@@ -1,0 +1,316 @@
+import type { LoanDetail, LoanSummary, UploadResult, UserProfile } from '../types';
+
+const STORAGE_TOKEN_KEY = 'rackphoto_auth_token';
+const STORAGE_COMPANY_PIN_KEY = 'rackphoto_company_pin';
+const STORAGE_API_URL_KEY = 'rackphoto_api_base_url';
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(message: string, status = 0, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function normalizeBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+/**
+ * 讀取 API 網址順序：
+ * 1. 網址列 ?api=https://... 參數（掃碼快速套用並存入 localStorage）
+ * 2. localStorage 手動覆寫設定
+ * 3. Vite 建置環境變數 VITE_API_BASE_URL
+ */
+export function getApiBaseUrl(): string {
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = params.get('api');
+    if (fromQuery && /^https?:\/\//i.test(fromQuery.trim())) {
+      const normalized = normalizeBaseUrl(fromQuery);
+      localStorage.setItem(STORAGE_API_URL_KEY, normalized);
+      // 清除網址列參數，避免重複覆寫
+      params.delete('api');
+      const cleanSearch = params.toString();
+      const newUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', newUrl);
+      return normalized;
+    }
+
+    const stored = localStorage.getItem(STORAGE_API_URL_KEY);
+    if (stored && stored.trim() !== '') {
+      return normalizeBaseUrl(stored);
+    }
+  }
+
+  const fromEnv = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
+  return normalizeBaseUrl(fromEnv);
+}
+
+export function setApiBaseUrl(url: string): void {
+  const normalized = normalizeBaseUrl(url);
+  if (normalized === '') {
+    localStorage.removeItem(STORAGE_API_URL_KEY);
+  } else {
+    localStorage.setItem(STORAGE_API_URL_KEY, normalized);
+  }
+}
+
+export function getAuthToken(): string {
+  return localStorage.getItem(STORAGE_TOKEN_KEY) ?? '';
+}
+
+export function setAuthToken(token: string): void {
+  if (token) {
+    localStorage.setItem(STORAGE_TOKEN_KEY, token);
+  } else {
+    localStorage.removeItem(STORAGE_TOKEN_KEY);
+  }
+}
+
+export function getCompanyPin(): string {
+  return localStorage.getItem(STORAGE_COMPANY_PIN_KEY) ?? '';
+}
+
+export function setCompanyPin(pin: string): void {
+  const trimmed = pin.trim();
+  if (trimmed) {
+    localStorage.setItem(STORAGE_COMPANY_PIN_KEY, trimmed);
+  } else {
+    localStorage.removeItem(STORAGE_COMPANY_PIN_KEY);
+  }
+}
+
+function buildUrl(path: string, query?: Record<string, string | number | undefined>): string {
+  const base = getApiBaseUrl();
+  if (!base) {
+    throw new ApiError('尚未設定公司電腦 API 連線網址，請點擊右上角「連線設定」填入 Tailscale HTTPS 網址', 0, 'NO_API_URL');
+  }
+  const url = new URL(`${base}${path}`);
+  if (query) {
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined && String(v) !== '') {
+        url.searchParams.set(k, String(v));
+      }
+    }
+  }
+  return url.toString();
+}
+
+async function requestJson<T>(
+  path: string,
+  options: {
+    method?: 'GET' | 'POST';
+    body?: Record<string, unknown>;
+    query?: Record<string, string | number | undefined>;
+    auth?: boolean;
+  } = {}
+): Promise<T> {
+  const url = buildUrl(path, options.query);
+  const headers: Record<string, string> = {};
+
+  if (options.body) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  if (options.auth !== false) {
+    const token = getAuthToken();
+    const companyPin = getCompanyPin();
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+      headers['X-Auth-Token'] = token;
+    }
+    if (companyPin) {
+      headers['X-Company-Pin'] = companyPin;
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: options.method ?? 'GET',
+      headers,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    throw new ApiError(
+      '無法連線至公司電腦，請確認：(1) 電腦已開機且 XAMPP 與 Tailscale 運作中、(2) API 網址為 HTTPS',
+      0,
+      'NETWORK_ERROR'
+    );
+  }
+
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    throw new ApiError(`伺服器回應格式異常 (HTTP ${res.status})`, res.status);
+  }
+
+  if (!res.ok || data.status === 'error') {
+    const message = typeof data.message === 'string' ? data.message : `請求失敗 (HTTP ${res.status})`;
+    const code = typeof data.code === 'string' ? data.code : undefined;
+    throw new ApiError(message, res.status, code);
+  }
+
+  return data as T;
+}
+
+export async function checkHealth(): Promise<{ status: string; serverTime: string }> {
+  return requestJson('/api/health.php', { auth: false });
+}
+
+export async function loginApi(
+  companyPin: string,
+  username: string,
+  password: string
+): Promise<{ token: string; expiresAt: string; user: UserProfile }> {
+  const deviceInfo = `${navigator.platform || 'mobile'} | ${navigator.userAgent.slice(0, 120)}`;
+  const res = await requestJson<{
+    status: 'success';
+    token: string;
+    expiresAt: string;
+    user: UserProfile;
+  }>('/api/login.php', {
+    method: 'POST',
+    auth: false,
+    body: { companyPin, username, password, deviceInfo },
+  });
+  setCompanyPin(companyPin);
+  setAuthToken(res.token);
+  return { token: res.token, expiresAt: res.expiresAt, user: res.user };
+}
+
+export async function fetchMeApi(): Promise<UserProfile> {
+  const res = await requestJson<{ status: 'success'; user: UserProfile }>('/api/me.php');
+  return res.user;
+}
+
+export async function logoutApi(): Promise<void> {
+  try {
+    await requestJson('/api/logout.php', { method: 'POST' });
+  } catch {
+    // 離線狀態仍清除本機 Token
+  } finally {
+    setAuthToken('');
+  }
+}
+
+export async function fetchLoansApi(params: {
+  q?: string;
+  status?: 'active' | 'all';
+  limit?: number;
+}): Promise<LoanSummary[]> {
+  const res = await requestJson<{ status: 'success'; loans: LoanSummary[] }>('/api/loans.php', {
+    query: {
+      q: params.q,
+      status: params.status ?? 'active',
+      limit: params.limit ?? 80,
+    },
+  });
+  return res.loans;
+}
+
+export async function fetchLoanDetailApi(loanNo: string): Promise<LoanDetail> {
+  const res = await requestJson<{ status: 'success'; loan: LoanDetail }>('/api/loan-detail.php', {
+    query: { loan_no: loanNo },
+  });
+  return res.loan;
+}
+
+export async function fetchAuthenticatedPhotoUrl(loanNo: string, filename: string): Promise<string> {
+  const url = buildUrl('/api/photo.php', { loan_no: loanNo, file: filename });
+  const token = getAuthToken();
+  const companyPin = getCompanyPin();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+    headers['X-Auth-Token'] = token;
+  }
+  if (companyPin) {
+    headers['X-Company-Pin'] = companyPin;
+  }
+  const res = await fetch(url, { headers });
+  if (!res.ok) {
+    throw new ApiError('載入照片縮圖失敗', res.status);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+/**
+ * 使用 XMLHttpRequest 上傳，讓行動網路可以看到真實百分比進度條
+ */
+export function uploadPhotosApi(params: {
+  loanNo: string;
+  files: File[];
+  category: string;
+  note: string;
+  onProgress?: (percent: number) => void;
+}): Promise<UploadResult> {
+  return new Promise((resolve, reject) => {
+    let url: string;
+    try {
+      url = buildUrl('/api/upload.php');
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const token = getAuthToken();
+    const companyPin = getCompanyPin();
+    const formData = new FormData();
+    formData.append('loan_no', params.loanNo);
+    formData.append('category', params.category);
+    formData.append('note', params.note);
+    for (const file of params.files) {
+      formData.append('photos[]', file, file.name);
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.setRequestHeader('X-Auth-Token', token);
+    }
+    if (companyPin) {
+      xhr.setRequestHeader('X-Company-Pin', companyPin);
+    }
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && params.onProgress) {
+        const pct = Math.min(99, Math.round((evt.loaded / evt.total) * 100));
+        params.onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      try {
+        const data = JSON.parse(xhr.responseText) as UploadResult & { code?: string };
+        if (xhr.status >= 200 && xhr.status < 300 && data.status === 'success') {
+          params.onProgress?.(100);
+          resolve(data);
+        } else {
+          reject(new ApiError(data.message || `上傳失敗 (HTTP ${xhr.status})`, xhr.status, data.code));
+        }
+      } catch {
+        reject(new ApiError(`上傳回應異常 (HTTP ${xhr.status})`, xhr.status));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new ApiError('網路中斷，照片上傳失敗，請確認訊號後重試', 0, 'NETWORK_ERROR'));
+    };
+
+    xhr.ontimeout = () => {
+      reject(new ApiError('上傳逾時，請減少單次上傳張數或確認網路狀態', 0, 'TIMEOUT'));
+    };
+
+    xhr.timeout = 120000; // 2 分鐘逾時保護
+    xhr.send(formData);
+  });
+}

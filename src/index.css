@@ -1,0 +1,18 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, -apple-system, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+/* 原生 dialog 背景遮罩 */
+dialog::backdrop {
+  background-color: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(4px);
+}
