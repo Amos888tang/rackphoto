@@ -100,7 +100,8 @@ export function UploadedGallery({
   onAuthExpired,
 }: UploadedGalleryProps) {
   const [blobUrls, setBlobUrls] = useState<Record<string, string>>({});
-  const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
+  const [thumbErrors, setThumbErrors] = useState<Record<string, 'missing' | 'network'>>({});
+  const [previewFullUrl, setPreviewFullUrl] = useState<string>('');
   const [activeTab, setActiveTab] = useState<GalleryTab>('all');
   const [previewPhoto, setPreviewPhoto] = useState<UploadedPhotoMeta | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
@@ -258,11 +259,11 @@ export function UploadedGallery({
     };
 
     setBlobUrls(buildBlobUrlMap());
-    setFailedThumbs((prev) => {
-      const next: Record<string, boolean> = {};
-      for (const fn of Object.keys(prev)) {
+    setThumbErrors((prev) => {
+      const next: Record<string, 'missing' | 'network'> = {};
+      for (const [fn, kind] of Object.entries(prev)) {
         if (photoMap.has(fn) && !urlStoreRef.current.items[fn]) {
-          next[fn] = true;
+          next[fn] = kind;
         }
       }
       return next;
@@ -278,7 +279,7 @@ export function UploadedGallery({
       const cacheChecks = await Promise.all(
         toResolve.map(async (photo) => ({
           photo,
-          blob: await getCachedPhotoBlob(loanNo, photo.filename, photo.size),
+          blob: await getCachedPhotoBlob(loanNo, photo.filename, photo.size, 'thumb'),
         }))
       );
       if (cancelled) return;
@@ -304,7 +305,7 @@ export function UploadedGallery({
 
       if (uncached.length === 0) return;
 
-      // 第二階段：僅針對本機尚未快取的照片，併發（最多 4 張）向公司電腦抓取並自動寫入本機快取
+      // 第二階段：僅針對本機尚未快取的照片，併發（最多 4 張）抓取約 14KB 縮圖並寫入快取
       let sawMissingOnServer = false;
       let nextIdx = 0;
       const concurrency = Math.min(4, uncached.length);
@@ -315,7 +316,9 @@ export function UploadedGallery({
           if (idx >= uncached.length) break;
           const photo = uncached[idx];
           try {
-            const url = await fetchAuthenticatedPhotoUrl(loanNo, photo.filename, photo.size);
+            const url = await fetchAuthenticatedPhotoUrl(loanNo, photo.filename, photo.size, {
+              thumb: true,
+            });
             if (cancelled) {
               URL.revokeObjectURL(url);
               return;
@@ -324,10 +327,20 @@ export function UploadedGallery({
             if (prev) URL.revokeObjectURL(prev.url);
             urlStoreRef.current.items[photo.filename] = { size: photo.size, url };
             setBlobUrls((cur) => ({ ...cur, [photo.filename]: url }));
+            setThumbErrors((cur) => {
+              if (!cur[photo.filename]) return cur;
+              const next = { ...cur };
+              delete next[photo.filename];
+              return next;
+            });
           } catch (err) {
             if (cancelled) return;
-            setFailedThumbs((cur) => ({ ...cur, [photo.filename]: true }));
-            if (err instanceof ApiError && err.status === 404) {
+            const isMissing = err instanceof ApiError && err.status === 404;
+            setThumbErrors((cur) => ({
+              ...cur,
+              [photo.filename]: isMissing ? 'missing' : 'network',
+            }));
+            if (isMissing) {
               sawMissingOnServer = true;
             }
           }
@@ -360,6 +373,72 @@ export function UploadedGallery({
       dialog.close();
     }
   }, [previewPhoto]);
+
+  // 點開大圖預覽時先顯示已快取縮圖，並在背景補抓一次高解析原圖寫入快取
+  useEffect(() => {
+    if (!previewPhoto) {
+      setPreviewFullUrl('');
+      return;
+    }
+    let cancelled = false;
+    let createdFullUrl = '';
+    const target = previewPhoto;
+
+    async function loadFullPreview() {
+      try {
+        const url = await fetchAuthenticatedPhotoUrl(loanNo, target.filename, target.size, {
+          thumb: false,
+        });
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        createdFullUrl = url;
+        setPreviewFullUrl(url);
+      } catch {
+        // 即使原圖抓失敗，預覽仍可繼續顯示縮圖
+      }
+    }
+
+    void loadFullPreview();
+
+    return () => {
+      cancelled = true;
+      if (createdFullUrl) {
+        URL.revokeObjectURL(createdFullUrl);
+      }
+    };
+  }, [loanNo, previewPhoto]);
+
+  const handleRetryThumb = useCallback(
+    async (photo: UploadedPhotoMeta) => {
+      setThumbErrors((cur) => {
+        const next = { ...cur };
+        delete next[photo.filename];
+        return next;
+      });
+      try {
+        const url = await fetchAuthenticatedPhotoUrl(loanNo, photo.filename, photo.size, {
+          thumb: true,
+          forceNetwork: true,
+        });
+        const prev = urlStoreRef.current.items[photo.filename];
+        if (prev) URL.revokeObjectURL(prev.url);
+        urlStoreRef.current.items[photo.filename] = { size: photo.size, url };
+        setBlobUrls((cur) => ({ ...cur, [photo.filename]: url }));
+      } catch (err) {
+        const isMissing = err instanceof ApiError && err.status === 404;
+        setThumbErrors((cur) => ({
+          ...cur,
+          [photo.filename]: isMissing ? 'missing' : 'network',
+        }));
+        if (isMissing) {
+          void onPhotosDeleted();
+        }
+      }
+    },
+    [loanNo, onPhotosDeleted]
+  );
 
   useEffect(() => {
     const dialog = confirmDialogRef.current;
@@ -712,6 +791,7 @@ export function UploadedGallery({
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
           {filteredPhotos.map((photo) => {
             const imgUrl = blobUrls[photo.filename];
+            const errKind = thumbErrors[photo.filename];
             const isSelected = selectedFiles.includes(photo.filename);
             const isPendingConfirm = photo.checkStatus === 'pending_confirm';
             const isAutoAnomaly = photo.checkStatus === 'auto_anomaly';
@@ -724,6 +804,8 @@ export function UploadedGallery({
                 onClick={() => {
                   if (selectionMode) {
                     toggleFileSelection(photo.filename);
+                  } else if (errKind === 'network' && !imgUrl) {
+                    void handleRetryThumb(photo);
                   } else {
                     setPreviewPhoto(photo);
                   }
@@ -746,11 +828,18 @@ export function UploadedGallery({
                         selectionMode && isSelected ? 'opacity-85' : ''
                       }`}
                     />
-                  ) : failedThumbs[photo.filename] ? (
+                  ) : errKind === 'missing' ? (
                     <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-slate-100 px-2 text-center text-slate-400">
                       <AlertTriangle className="h-5 w-5 text-amber-500" />
                       <span className="text-[10px] font-medium text-slate-500">
-                        檔案已移除或無法載入
+                        檔案已移除
+                      </span>
+                    </div>
+                  ) : errKind === 'network' ? (
+                    <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-slate-100 px-2 text-center text-slate-500">
+                      <RefreshCw className="h-4 w-4 text-blue-600" />
+                      <span className="text-[10px] font-semibold text-blue-700">
+                        載入逾時，點此重試
                       </span>
                     </div>
                   ) : (
@@ -870,17 +959,26 @@ export function UploadedGallery({
             </div>
 
             <div className="flex flex-1 items-center justify-center overflow-auto bg-black p-2">
-              {blobUrls[previewPhoto.filename] ? (
+              {previewFullUrl || blobUrls[previewPhoto.filename] ? (
                 <img
-                  src={blobUrls[previewPhoto.filename]}
+                  src={previewFullUrl || blobUrls[previewPhoto.filename]}
                   alt={previewPhoto.displayName || previewPhoto.filename}
                   className="max-h-[58dvh] w-auto rounded-lg object-contain"
                 />
-              ) : failedThumbs[previewPhoto.filename] ? (
+              ) : thumbErrors[previewPhoto.filename] === 'missing' ? (
                 <div className="my-12 flex flex-col items-center gap-2 text-center text-slate-300">
                   <AlertTriangle className="h-7 w-7 text-amber-400" />
                   <span className="text-xs">此照片在電腦端已被移除，請點擊「重新整理」同步清單</span>
                 </div>
+              ) : thumbErrors[previewPhoto.filename] === 'network' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleRetryThumb(previewPhoto)}
+                  className="my-12 flex flex-col items-center gap-2 rounded-xl border border-slate-700 bg-slate-900 px-5 py-4 text-center text-slate-200 active:bg-slate-800"
+                >
+                  <RefreshCw className="h-6 w-6 text-sky-400" />
+                  <span className="text-xs">網路連線不穩，點擊重新載入照片</span>
+                </button>
               ) : (
                 <Loader2 className="my-12 h-8 w-8 animate-spin text-slate-400" />
               )}

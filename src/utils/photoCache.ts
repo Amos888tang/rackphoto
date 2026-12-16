@@ -1,21 +1,28 @@
 /**
  * 手機端已上傳／已瀏覽照片持久化快取
  * - 優先使用瀏覽器 Cache Storage（HTTPS PWA 環境跨分頁、重新開啟放行單依然永久有效）
- * - 搭配記憶體 Map 備援（不支援 Cache Storage 的環境於同一工作階段內亦免重複下載）
+ * - 區分 thumb（約 14KB 清單縮圖）與 full（點擊預覽／本機上傳原圖），讀取縮圖時若已有原圖直接複用
  * - 以上傳後回傳的 (loanNo, filename, size) 為不可變鍵值，電腦端刪除或異動時自動精準淘汰
  */
 
-const CACHE_NAME = 'rackphoto-media-v1';
+export type PhotoCacheVariant = 'thumb' | 'full';
+
+const CACHE_NAME = 'rackphoto-media-v2';
 const CACHE_ORIGIN = 'https://rackphoto-cache.invalid';
-const MAX_CACHE_ENTRIES = 250;
+const MAX_CACHE_ENTRIES = 350;
 
 const memoryFallback = new Map<string, Blob>();
 
-function buildCacheUrl(loanNo: string, filename: string, size?: number): string {
+function buildCacheUrl(
+  loanNo: string,
+  filename: string,
+  size?: number,
+  variant: PhotoCacheVariant = 'full'
+): string {
   const safeLoan = encodeURIComponent(loanNo);
   const safeFile = encodeURIComponent(filename);
   const sizePart = typeof size === 'number' && size > 0 ? `&s=${size}` : '';
-  return `${CACHE_ORIGIN}/photo?loan=${safeLoan}&file=${safeFile}${sizePart}`;
+  return `${CACHE_ORIGIN}/photo?loan=${safeLoan}&file=${safeFile}${sizePart}&v=${variant}`;
 }
 
 function buildLoanPrefix(loanNo: string): string {
@@ -45,43 +52,33 @@ async function enforceCacheLimit(cache: Cache): Promise<void> {
   }
 }
 
-export async function getCachedPhotoBlob(
-  loanNo: string,
-  filename: string,
-  size?: number
-): Promise<Blob | null> {
-  const exactKey = buildCacheUrl(loanNo, filename, size);
-  const memHit = memoryFallback.get(exactKey);
+async function readSingleKey(cacheKey: string, filePrefix: string, allowPrefix: boolean, variant: PhotoCacheVariant): Promise<Blob | null> {
+  const memHit = memoryFallback.get(cacheKey);
   if (memHit) {
     return memHit;
   }
-
   if (!hasCacheStorage()) {
     return null;
   }
-
   try {
     const cache = await window.caches.open(CACHE_NAME);
-    const match = await cache.match(exactKey);
+    const match = await cache.match(cacheKey);
     if (match) {
       const blob = await match.blob();
       if (blob.size > 0) {
-        memoryFallback.set(exactKey, blob);
+        memoryFallback.set(cacheKey, blob);
         return blob;
       }
     }
-
-    // 若呼叫端未傳 size，嘗試以不帶 size 的前綴比對同一檔案
-    if (!size || size <= 0) {
-      const filePrefix = buildFilePrefix(loanNo, filename);
+    if (allowPrefix) {
       const keys = await cache.keys();
       for (const req of keys) {
-        if (req.url === filePrefix || req.url.startsWith(`${filePrefix}&`)) {
+        if (req.url.startsWith(`${filePrefix}&`) && req.url.endsWith(`&v=${variant}`)) {
           const resp = await cache.match(req);
           if (resp) {
             const blob = await resp.blob();
             if (blob.size > 0) {
-              memoryFallback.set(exactKey, blob);
+              memoryFallback.set(cacheKey, blob);
               return blob;
             }
           }
@@ -91,22 +88,42 @@ export async function getCachedPhotoBlob(
   } catch {
     // Cache Storage 讀取異常時靜默降級
   }
-
   return null;
+}
+
+export async function getCachedPhotoBlob(
+  loanNo: string,
+  filename: string,
+  size?: number,
+  variant: PhotoCacheVariant = 'full'
+): Promise<Blob | null> {
+  const filePrefix = buildFilePrefix(loanNo, filename);
+  const allowPrefix = !size || size <= 0;
+
+  // 若需要縮圖且手機已有完整圖（例如剛在本機拍照上傳或曾看過大圖），直接複用免再抓網路
+  if (variant === 'thumb') {
+    const fullKey = buildCacheUrl(loanNo, filename, size, 'full');
+    const fullHit = await readSingleKey(fullKey, filePrefix, allowPrefix, 'full');
+    if (fullHit) return fullHit;
+  }
+
+  const key = buildCacheUrl(loanNo, filename, size, variant);
+  return readSingleKey(key, filePrefix, allowPrefix, variant);
 }
 
 export async function putCachedPhotoBlob(
   loanNo: string,
   filename: string,
   size: number | undefined,
-  blob: Blob
+  blob: Blob,
+  variant: PhotoCacheVariant = 'full'
 ): Promise<void> {
   if (!loanNo || !filename || blob.size === 0) {
     return;
   }
 
   const effectiveSize = size && size > 0 ? size : blob.size;
-  const exactKey = buildCacheUrl(loanNo, filename, effectiveSize);
+  const exactKey = buildCacheUrl(loanNo, filename, effectiveSize, variant);
   memoryFallback.set(exactKey, blob);
 
   if (!hasCacheStorage()) {
@@ -120,6 +137,7 @@ export async function putCachedPhotoBlob(
       headers: {
         'Content-Type': blob.type || 'image/jpeg',
         'X-Photo-Size': String(effectiveSize),
+        'X-Photo-Variant': variant,
       },
     });
     await cache.put(exactKey, response);
@@ -167,9 +185,11 @@ export async function moveCachedPhoto(
   if (!loanNo || !oldFilename || !newFilename || oldFilename === newFilename) {
     return;
   }
-  const existing = await getCachedPhotoBlob(loanNo, oldFilename, size);
-  if (existing) {
-    await putCachedPhotoBlob(loanNo, newFilename, size ?? existing.size, existing);
+  for (const variant of ['full', 'thumb'] as const) {
+    const existing = await getCachedPhotoBlob(loanNo, oldFilename, size, variant);
+    if (existing) {
+      await putCachedPhotoBlob(loanNo, newFilename, size ?? existing.size, existing, variant);
+    }
   }
   await removeCachedLoanPhotos(loanNo, [oldFilename]);
 }
@@ -182,16 +202,17 @@ export async function pruneLoanPhotoCache(
     return;
   }
 
-  const validUrls = new Set(
-    activePhotos.map((p) => buildCacheUrl(loanNo, p.filename, p.size))
-  );
+  const validUrls = new Set<string>();
+  for (const p of activePhotos) {
+    validUrls.add(buildCacheUrl(loanNo, p.filename, p.size, 'full'));
+    validUrls.add(buildCacheUrl(loanNo, p.filename, p.size, 'thumb'));
+  }
   const validFilePrefixes = activePhotos.map((p) => buildFilePrefix(loanNo, p.filename));
   const loanPrefix = buildLoanPrefix(loanNo);
 
   const isStillValid = (url: string): boolean => {
     if (!url.startsWith(loanPrefix)) return true;
     if (validUrls.has(url)) return true;
-    // 若 activePhoto 沒帶 size，允許前綴吻合
     return validFilePrefixes.some((p, idx) => {
       const hasSize = Boolean(activePhotos[idx]?.size && activePhotos[idx].size! > 0);
       return !hasSize && (url === p || url.startsWith(`${p}&`));

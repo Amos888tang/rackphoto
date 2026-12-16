@@ -251,14 +251,22 @@ export async function fetchLoanDetailApi(loanNo: string): Promise<LoanDetail> {
 export async function fetchAuthenticatedPhotoUrl(
   loanNo: string,
   filename: string,
-  size?: number
+  size?: number,
+  options: { thumb?: boolean; forceNetwork?: boolean } = {}
 ): Promise<string> {
-  const cachedBlob = await getCachedPhotoBlob(loanNo, filename, size);
-  if (cachedBlob) {
-    return URL.createObjectURL(cachedBlob);
+  const variant = options.thumb ? 'thumb' : 'full';
+  if (!options.forceNetwork) {
+    const cachedBlob = await getCachedPhotoBlob(loanNo, filename, size, variant);
+    if (cachedBlob) {
+      return URL.createObjectURL(cachedBlob);
+    }
   }
 
-  const url = buildUrl('/api/photo.php', { loan_no: loanNo, file: filename });
+  const url = buildUrl('/api/photo.php', {
+    loan_no: loanNo,
+    file: filename,
+    thumb: options.thumb ? '1' : undefined,
+  });
   const token = getAuthToken();
   const companyPin = getCompanyPin();
   const headers: Record<string, string> = {};
@@ -269,16 +277,51 @@ export async function fetchAuthenticatedPhotoUrl(
   if (companyPin) {
     headers['X-Company-Pin'] = companyPin;
   }
-  const res = await fetch(url, { headers, cache: 'default' });
-  if (!res.ok) {
-    if (res.status === 404) {
-      void removeCachedLoanPhotos(loanNo, [filename]);
+
+  const maxAttempts = 2;
+  const timeoutMs = options.thumb ? 20000 : 35000;
+  let lastError: unknown = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        headers,
+        cache: 'default',
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        if (res.status === 404) {
+          void removeCachedLoanPhotos(loanNo, [filename]);
+        }
+        const err = new ApiError('載入照片縮圖失敗', res.status);
+        if (res.status === 401 || res.status === 404 || attempt === maxAttempts) {
+          throw err;
+        }
+        lastError = err;
+      } else {
+        const blob = await res.blob();
+        if (blob.size === 0) {
+          throw new ApiError('照片內容為空，請重試', 502);
+        }
+        await putCachedPhotoBlob(loanNo, filename, size ?? blob.size, blob, variant);
+        return URL.createObjectURL(blob);
+      }
+    } catch (err) {
+      lastError = err;
+      if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
+        throw err;
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((r) => window.setTimeout(r, 450));
+      }
+    } finally {
+      window.clearTimeout(timer);
     }
-    throw new ApiError('載入照片縮圖失敗', res.status);
   }
-  const blob = await res.blob();
-  await putCachedPhotoBlob(loanNo, filename, size ?? blob.size, blob);
-  return URL.createObjectURL(blob);
+
+  throw lastError instanceof Error ? lastError : new ApiError('網路逾時，載入照片失敗', 0, 'TIMEOUT');
 }
 
 /**

@@ -115,7 +115,9 @@ export function PhotoUploader({
       for (const photo of warningPhotos) {
         if (cancelled) break;
         try {
-          const url = await fetchAuthenticatedPhotoUrl(loanNo, photo.filename, photo.size);
+          const url = await fetchAuthenticatedPhotoUrl(loanNo, photo.filename, photo.size, {
+            thumb: true,
+          });
           if (cancelled) {
             URL.revokeObjectURL(url);
             break;

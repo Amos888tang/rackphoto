@@ -174,7 +174,12 @@ export default function App() {
                   <Camera className="h-5 w-5 text-sky-300" />
                 </div>
                 <div>
-                  <h1 className="text-sm font-bold leading-tight">成品架外借照片上傳</h1>
+                  <h1 className="text-sm font-bold leading-tight">
+                    成品架外借照片上傳{' '}
+                    <span className="font-mono text-[10px] font-normal text-sky-300/80">
+                      v1216.2
+                    </span>
+                  </h1>
                   <p className="text-[11px] text-slate-300">
                     {user.name}
                     {user.empNo ? ` (${user.empNo})` : ''}
