@@ -141,6 +141,7 @@ async function requestJson<T>(
     res = await fetch(url, {
       method: options.method ?? 'GET',
       headers,
+      cache: 'no-store',
       body: options.body ? JSON.stringify(options.body) : undefined,
     });
   } catch {
@@ -167,8 +168,20 @@ async function requestJson<T>(
   return data as T;
 }
 
-export async function checkHealth(): Promise<{ status: string; serverTime: string }> {
-  return requestJson('/api/health.php', { auth: false });
+export interface HealthStatus {
+  status: string;
+  serverTime: string;
+  xampp?: boolean;
+  mysql?: boolean;
+  tailscale?: boolean;
+  viaTailscale?: boolean;
+}
+
+export async function checkHealth(): Promise<HealthStatus> {
+  return requestJson<HealthStatus>('/api/health.php', {
+    auth: false,
+    query: { _t: Date.now() },
+  });
 }
 
 export async function loginApi(
@@ -224,7 +237,7 @@ export async function fetchLoansApi(params: {
 
 export async function fetchLoanDetailApi(loanNo: string): Promise<LoanDetail> {
   const res = await requestJson<{ status: 'success'; loan: LoanDetail }>('/api/loan-detail.php', {
-    query: { loan_no: loanNo },
+    query: { loan_no: loanNo, _t: Date.now() },
   });
   return res.loan;
 }
@@ -241,7 +254,7 @@ export async function fetchAuthenticatedPhotoUrl(loanNo: string, filename: strin
   if (companyPin) {
     headers['X-Company-Pin'] = companyPin;
   }
-  const res = await fetch(url, { headers });
+  const res = await fetch(url, { headers, cache: 'no-store' });
   if (!res.ok) {
     throw new ApiError('載入照片縮圖失敗', res.status);
   }

@@ -32,6 +32,7 @@ export default function App() {
   const [selectedDocNo, setSelectedDocNo] = useState('');
   const [loanDetail, setLoanDetail] = useState<LoanDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailRefreshing, setDetailRefreshing] = useState(false);
   const [bannerError, setBannerError] = useState('');
 
   const handleAuthExpired = useCallback(() => {
@@ -95,11 +96,16 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [user, searchQuery, statusFilter, loadLoans]);
 
-  // 載入選定外借單詳細資料
+  // 載入選定外借單詳細資料（silent=true 時保留現有區塊與操作提示，僅靜默更新照片與明細）
   const loadLoanDetail = useCallback(
-    async (docNo: string) => {
+    async (docNo: string, options: { silent?: boolean } = {}) => {
       if (!docNo || !user) return;
-      setDetailLoading(true);
+      const silent = Boolean(options.silent);
+      if (silent) {
+        setDetailRefreshing(true);
+      } else {
+        setDetailLoading(true);
+      }
       setBannerError('');
       try {
         const detail = await fetchLoanDetailApi(docNo);
@@ -111,7 +117,11 @@ export default function App() {
         }
         setBannerError(err instanceof Error ? err.message : '載入外借單詳細資料失敗');
       } finally {
-        setDetailLoading(false);
+        if (silent) {
+          setDetailRefreshing(false);
+        } else {
+          setDetailLoading(false);
+        }
       }
     },
     [user, handleAuthExpired]
@@ -122,12 +132,12 @@ export default function App() {
     loadLoanDetail(docNo);
   };
 
-  const handlePhotoUploaded = () => {
-    if (selectedDocNo) {
-      loadLoanDetail(selectedDocNo);
-    }
-    loadLoans(searchQuery, statusFilter);
-  };
+  const handlePhotoUploaded = useCallback(async () => {
+    await Promise.all([
+      selectedDocNo ? loadLoanDetail(selectedDocNo, { silent: true }) : Promise.resolve(),
+      loadLoans(searchQuery, statusFilter),
+    ]);
+  }, [selectedDocNo, loadLoanDetail, loadLoans, searchQuery, statusFilter]);
 
   const handleLogout = async () => {
     await logoutApi();
@@ -234,6 +244,7 @@ export default function App() {
                   loanNo={loanDetail.fullDocNo}
                   expectedRacks={loanDetail.rackCodes}
                   photos={loanDetail.photos}
+                  refreshing={detailRefreshing}
                   onPhotosDeleted={handlePhotoUploaded}
                   onAuthExpired={handleAuthExpired}
                 />

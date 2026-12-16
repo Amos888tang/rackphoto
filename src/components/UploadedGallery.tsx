@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -6,13 +6,16 @@ import {
   FolderOpen,
   Image as ImageIcon,
   Loader2,
+  RefreshCw,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   ApiError,
+  checkHealth,
   deletePhotosApi,
   fetchAuthenticatedPhotoUrl,
+  getApiBaseUrl,
   resolvePhotoCheckApi,
 } from '../api/client';
 import type { UploadedPhotoMeta } from '../types';
@@ -22,8 +25,20 @@ interface UploadedGalleryProps {
   loanNo: string;
   expectedRacks?: string[];
   photos: UploadedPhotoMeta[];
-  onPhotosDeleted: () => void;
+  refreshing?: boolean;
+  onPhotosDeleted: () => Promise<void> | void;
   onAuthExpired: () => void;
+}
+
+type LightTone = 'ok' | 'warn' | 'error' | 'checking';
+
+interface ConnectionLightsState {
+  xamppTone: LightTone;
+  xamppLabel: string;
+  tailscaleTone: LightTone;
+  tailscaleLabel: string;
+  latencyMs: number | null;
+  checkedAt: string;
 }
 
 type GalleryTab = 'all' | '外借成品架' | '歸還成品架' | '異常成品架';
@@ -79,10 +94,12 @@ export function UploadedGallery({
   loanNo,
   expectedRacks = [],
   photos,
+  refreshing = false,
   onPhotosDeleted,
   onAuthExpired,
 }: UploadedGalleryProps) {
   const [blobUrls, setBlobUrls] = useState<Record<string, string>>({});
+  const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
   const [activeTab, setActiveTab] = useState<GalleryTab>('all');
   const [previewPhoto, setPreviewPhoto] = useState<UploadedPhotoMeta | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
@@ -90,6 +107,14 @@ export function UploadedGallery({
   const [confirmTargets, setConfirmTargets] = useState<string[] | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [resolving, setResolving] = useState(false);
+  const [connLights, setConnLights] = useState<ConnectionLightsState>({
+    xamppTone: 'checking',
+    xamppLabel: 'XAMPP 檢查中',
+    tailscaleTone: 'checking',
+    tailscaleLabel: 'Tailscale 檢查中',
+    latencyMs: null,
+    checkedAt: '',
+  });
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'warning' | 'error';
     text: string;
@@ -98,9 +123,77 @@ export function UploadedGallery({
   const previewDialogRef = useRef<HTMLDialogElement>(null);
   const confirmDialogRef = useRef<HTMLDialogElement>(null);
   const pressedOutsidePreviewRef = useRef(false);
+  const autoSyncedMissingRef = useRef('');
 
   const previewTitleId = useId();
   const confirmTitleId = useId();
+
+  const refreshConnectionStatus = useCallback(async () => {
+    const baseUrl = getApiBaseUrl().toLowerCase();
+    const isTsUrl = baseUrl.includes('.ts.net');
+    const startedAt = performance.now();
+
+    try {
+      const health = await checkHealth();
+      const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
+      const nowStr = new Date().toLocaleTimeString('zh-TW', {
+        hour12: false,
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+
+      const xamppOk = health.xampp !== false && health.mysql !== false;
+      const xamppTone: LightTone = xamppOk ? 'ok' : health.mysql === false ? 'warn' : 'error';
+      const xamppLabel = xamppOk
+        ? 'XAMPP 正常'
+        : health.mysql === false
+          ? 'XAMPP(MySQL異常)'
+          : 'XAMPP 異常';
+
+      const tailscaleConnected = Boolean(health.viaTailscale || isTsUrl || health.tailscale);
+      const tailscaleTone: LightTone = tailscaleConnected ? 'ok' : 'warn';
+      const tailscaleLabel =
+        health.viaTailscale || isTsUrl
+          ? 'Tailscale 已連線'
+          : health.tailscale
+            ? 'Tailscale 就緒(內網)'
+            : 'Tailscale 未經由通道';
+
+      setConnLights({
+        xamppTone,
+        xamppLabel,
+        tailscaleTone,
+        tailscaleLabel,
+        latencyMs,
+        checkedAt: nowStr,
+      });
+    } catch (err) {
+      const nowStr = new Date().toLocaleTimeString('zh-TW', {
+        hour12: false,
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      const isHttpServerErr = err instanceof ApiError && err.status >= 500;
+      setConnLights({
+        xamppTone: 'error',
+        xamppLabel: isHttpServerErr ? 'XAMPP 異常' : 'XAMPP 離線',
+        tailscaleTone: isHttpServerErr && isTsUrl ? 'ok' : 'error',
+        tailscaleLabel: isHttpServerErr && isTsUrl ? 'Tailscale 通道正常' : 'Tailscale 未連線',
+        latencyMs: null,
+        checkedAt: nowStr,
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshConnectionStatus();
+    const timer = window.setInterval(() => {
+      void refreshConnectionStatus();
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [loanNo, refreshConnectionStatus]);
 
   useEffect(() => {
     setActiveTab('all');
@@ -109,6 +202,7 @@ export function UploadedGallery({
     setConfirmTargets(null);
     setPreviewPhoto(null);
     setFeedback(null);
+    autoSyncedMissingRef.current = '';
   }, [loanNo]);
 
   useEffect(() => {
@@ -122,10 +216,13 @@ export function UploadedGallery({
   useEffect(() => {
     let cancelled = false;
     const createdUrls: string[] = [];
+    const batchKey = `${loanNo}:${photos.map((p) => p.filename).join('|')}`;
 
     setBlobUrls({});
+    setFailedThumbs({});
 
     async function loadAll() {
+      let sawMissingOnServer = false;
       for (const photo of photos) {
         if (cancelled) break;
         try {
@@ -136,14 +233,22 @@ export function UploadedGallery({
           }
           createdUrls.push(url);
           setBlobUrls((prev) => ({ ...prev, [photo.filename]: url }));
-        } catch {
-          // 單張縮圖載入失敗不影響其餘照片
+        } catch (err) {
+          if (cancelled) break;
+          setFailedThumbs((prev) => ({ ...prev, [photo.filename]: true }));
+          if (err instanceof ApiError && err.status === 404) {
+            sawMissingOnServer = true;
+          }
         }
+      }
+      if (!cancelled && sawMissingOnServer && autoSyncedMissingRef.current !== batchKey) {
+        autoSyncedMissingRef.current = batchKey;
+        await Promise.resolve(onPhotosDeleted());
       }
     }
 
     if (photos.length > 0) {
-      loadAll();
+      void loadAll();
     }
 
     return () => {
@@ -152,7 +257,7 @@ export function UploadedGallery({
         URL.revokeObjectURL(u);
       }
     };
-  }, [loanNo, photos]);
+  }, [loanNo, photos, onPhotosDeleted]);
 
   useEffect(() => {
     const dialog = previewDialogRef.current;
@@ -218,6 +323,12 @@ export function UploadedGallery({
     setSelectedFiles([]);
   };
 
+  const handleManualRefresh = async () => {
+    if (refreshing || deleting) return;
+    setFeedback(null);
+    await Promise.all([refreshConnectionStatus(), Promise.resolve(onPhotosDeleted())]);
+  };
+
   const handleConfirmDelete = async () => {
     if (!confirmTargets || confirmTargets.length === 0 || deleting) return;
 
@@ -239,7 +350,8 @@ export function UploadedGallery({
         type: 'success',
         text: `${res.message}（電腦路徑 D:\\成品架外借照片\\${loanNo}\\ 已同步移除）`,
       });
-      onPhotosDeleted();
+      await Promise.resolve(onPhotosDeleted());
+      void refreshConnectionStatus();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setConfirmTargets(null);
@@ -247,10 +359,16 @@ export function UploadedGallery({
         return;
       }
       setConfirmTargets(null);
+      setSelectionMode(false);
+      setSelectedFiles([]);
+      setPreviewPhoto(null);
+      const errMsg = err instanceof Error ? err.message : '刪除照片失敗，請稍後再試';
       setFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : '刪除照片失敗，請稍後再試',
+        type: 'warning',
+        text: `${errMsg}，已自動重新載入本區最新照片清單`,
       });
+      await Promise.resolve(onPhotosDeleted());
+      void refreshConnectionStatus();
     } finally {
       setDeleting(false);
     }
@@ -271,7 +389,7 @@ export function UploadedGallery({
         type: decision === 'move_to_anomaly' ? 'warning' : 'success',
         text: res.message,
       });
-      onPhotosDeleted();
+      await Promise.resolve(onPhotosDeleted());
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setPreviewPhoto(null);
@@ -292,9 +410,23 @@ export function UploadedGallery({
   const pendingConfirmCount = photos.filter((p) => p.checkStatus === 'pending_confirm').length;
   const normalizedExpected = expectedRacks.filter((r) => r && r !== '無號碼');
 
+  const getDotClass = (tone: LightTone) => {
+    if (tone === 'ok') return 'bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.7)]';
+    if (tone === 'warn') return 'bg-amber-500 shadow-[0_0_6px_rgba(245,158,11,0.65)]';
+    if (tone === 'error') return 'bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.7)]';
+    return 'bg-slate-400 animate-pulse';
+  };
+
+  const getBadgeToneClass = (tone: LightTone) => {
+    if (tone === 'ok') return 'border-emerald-200 bg-emerald-50/80 text-emerald-800';
+    if (tone === 'warn') return 'border-amber-200 bg-amber-50 text-amber-800';
+    if (tone === 'error') return 'border-rose-200 bg-rose-50 text-rose-800';
+    return 'border-slate-200 bg-slate-50 text-slate-600';
+  };
+
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <FolderOpen className="h-5 w-5 text-blue-700" />
           <h2 className="text-base font-bold text-slate-900">
@@ -302,8 +434,17 @@ export function UploadedGallery({
           </h2>
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="font-mono text-[11px] text-slate-400">/{loanNo}/</span>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleManualRefresh()}
+            disabled={refreshing || deleting}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition active:bg-slate-100 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-blue-600' : ''}`} />
+            {refreshing ? '更新中' : '重新整理'}
+          </button>
+
           {photos.length > 0 && !selectionMode && (
             <button
               type="button"
@@ -318,6 +459,43 @@ export function UploadedGallery({
             </button>
           )}
         </div>
+      </div>
+
+      {/* XAMPP + Tailscale 連線狀態燈號 */}
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-2.5 py-1.5">
+        <button
+          type="button"
+          onClick={() => void refreshConnectionStatus()}
+          title="點擊立即檢測 XAMPP 與 Tailscale 連線"
+          className="flex flex-wrap items-center gap-1.5 text-left"
+        >
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${getBadgeToneClass(
+              connLights.xamppTone
+            )}`}
+          >
+            <span className={`h-2 w-2 rounded-full ${getDotClass(connLights.xamppTone)}`} />
+            {connLights.xamppLabel}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${getBadgeToneClass(
+              connLights.tailscaleTone
+            )}`}
+          >
+            <span className={`h-2 w-2 rounded-full ${getDotClass(connLights.tailscaleTone)}`} />
+            {connLights.tailscaleLabel}
+          </span>
+          {connLights.latencyMs !== null && (
+            <span className="font-mono text-[10px] text-slate-400">
+              {connLights.latencyMs}ms
+            </span>
+          )}
+        </button>
+
+        <span className="font-mono text-[11px] text-slate-400">
+          /{loanNo}/
+          {connLights.checkedAt ? ` · ${connLights.checkedAt}` : ''}
+        </span>
       </div>
 
       {/* 三分類資料夾分區切換 */}
@@ -476,6 +654,13 @@ export function UploadedGallery({
                         selectionMode && isSelected ? 'opacity-85' : ''
                       }`}
                     />
+                  ) : failedThumbs[photo.filename] ? (
+                    <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-slate-100 px-2 text-center text-slate-400">
+                      <AlertTriangle className="h-5 w-5 text-amber-500" />
+                      <span className="text-[10px] font-medium text-slate-500">
+                        檔案已移除或無法載入
+                      </span>
+                    </div>
                   ) : (
                     <div className="flex h-full w-full items-center justify-center">
                       <Loader2 className="h-5 w-5 animate-spin text-slate-400" />
@@ -599,6 +784,11 @@ export function UploadedGallery({
                   alt={previewPhoto.displayName || previewPhoto.filename}
                   className="max-h-[58dvh] w-auto rounded-lg object-contain"
                 />
+              ) : failedThumbs[previewPhoto.filename] ? (
+                <div className="my-12 flex flex-col items-center gap-2 text-center text-slate-300">
+                  <AlertTriangle className="h-7 w-7 text-amber-400" />
+                  <span className="text-xs">此照片在電腦端已被移除，請點擊「重新整理」同步清單</span>
+                </div>
               ) : (
                 <Loader2 className="my-12 h-8 w-8 animate-spin text-slate-400" />
               )}
