@@ -42,10 +42,23 @@ function isPointerOutside(
 }
 
 function getPhotoBucket(photo: UploadedPhotoMeta): '外借成品架' | '歸還成品架' | '異常成品架' | '' {
-  if (photo.folder === '外借成品架' || photo.category === '外借成品架照片') return '外借成品架';
-  if (photo.folder === '歸還成品架' || photo.category === '歸還成品架照片') return '歸還成品架';
+  if (
+    photo.folder === '外借成品架' ||
+    photo.category === '外借照片' ||
+    photo.category === '外借成品架照片'
+  ) {
+    return '外借成品架';
+  }
+  if (
+    photo.folder === '歸還成品架' ||
+    photo.category === '歸還照片' ||
+    photo.category === '歸還成品架照片'
+  ) {
+    return '歸還成品架';
+  }
   if (
     photo.folder === '異常成品架' ||
+    photo.category === '異常照片' ||
     photo.category === '歸還異常照片' ||
     photo.category === '異常紀錄'
   ) {
@@ -313,9 +326,9 @@ export function UploadedGallery({
           {(
             [
               { id: 'all', label: `全部 (${tabCounts.all})` },
-              { id: '外借成品架', label: `外借成品架 (${tabCounts.外借成品架})` },
-              { id: '歸還成品架', label: `歸還成品架 (${tabCounts.歸還成品架})` },
-              { id: '異常成品架', label: `歸還異常照片區 (${tabCounts.異常成品架})` },
+              { id: '外借成品架', label: `外借照片 (${tabCounts.外借成品架})` },
+              { id: '歸還成品架', label: `歸還照片 (${tabCounts.歸還成品架})` },
+              { id: '異常成品架', label: `異常照片區 (${tabCounts.異常成品架})` },
             ] as Array<{ id: GalleryTab; label: string }>
           ).map((tab) => {
             const active = activeTab === tab.id;
@@ -346,7 +359,7 @@ export function UploadedGallery({
         <div className="mb-3 flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
           <span>
-            尚有 {pendingConfirmCount} 張「外借成品架照片」辨識架號不符待確認，請點擊照片預覽並選擇處置。
+            尚有 {pendingConfirmCount} 張照片辨識架號不符或未滿 5 碼（待確認警示），請點擊照片預覽並選擇處置。
           </span>
         </div>
       )}
@@ -517,7 +530,12 @@ export function UploadedGallery({
                         photo.ocrStatus === 'mismatch' ? 'text-rose-700' : 'text-emerald-700'
                       }`}
                     >
-                      辨識：{photo.detectedRacks.join(', ')}
+                      {photo.qrRacks && photo.qrRacks.length > 0 ? 'QR/辨識：' : '辨識：'}
+                      {photo.detectedRacks.join(', ')}
+                    </p>
+                  ) : photo.ocrStatus === 'incomplete' ? (
+                    <p className="mt-0.5 truncate font-mono text-[10px] font-semibold text-amber-700">
+                      未滿5碼：{photo.partialRacks?.join(', ') || '不完整'}
                     </p>
                   ) : null}
                   {photo.note ? (
@@ -586,12 +604,17 @@ export function UploadedGallery({
               )}
             </div>
 
-            {/* 待確認異常處置列（外借成品架照片異常時） */}
+            {/* 待確認異常處置列（架號不符或未滿 5 碼時） */}
             {previewPhoto.checkStatus === 'pending_confirm' && (
               <div className="border-t border-amber-500/40 bg-amber-950/90 px-4 py-3 text-xs">
                 <p className="font-bold text-amber-200">
-                  外借架號辨識不符（辨識：{previewPhoto.detectedRacks?.join(', ') || '—'} ｜ 實際借出：
-                  {normalizedExpected.length > 0 ? normalizedExpected.join(', ') : '無號碼'}）
+                  {previewPhoto.ocrStatus === 'incomplete'
+                    ? `僅辨識到不完整架號（未滿 5 碼：${previewPhoto.partialRacks?.join(', ') || '—'}）｜實際借出：${
+                        normalizedExpected.length > 0 ? normalizedExpected.join(', ') : '無號碼'
+                      }`
+                    : `架號辨識不符（辨識：${previewPhoto.detectedRacks?.join(', ') || '—'} ｜ 實際借出：${
+                        normalizedExpected.length > 0 ? normalizedExpected.join(', ') : '無號碼'
+                      }）`}
                 </p>
                 <div className="mt-2 grid grid-cols-2 gap-2">
                   <button

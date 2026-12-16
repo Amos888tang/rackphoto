@@ -44,10 +44,12 @@ export interface UploadedPhotoMeta {
   category: string;
   originalCategory?: string;
   note: string;
-  ocrStatus?: 'matched' | 'mismatch' | 'unreadable' | '';
+  ocrStatus?: 'matched' | 'mismatch' | 'incomplete' | 'unreadable' | '';
   detectedRacks?: string[];
   matchedRacks?: string[];
   mismatchedRacks?: string[];
+  partialRacks?: string[];
+  qrRacks?: string[];
   checkStatus?: string;
 }
 
@@ -94,6 +96,7 @@ export interface OcrUploadSummary {
   autoAnomalyCount: number;
   manualAnomalyCount: number;
   matchedCount: number;
+  incompleteCount?: number;
   unreadableCount: number;
   engineError?: string;
   warningPhotos: UploadedPhotoMeta[];
@@ -136,9 +139,9 @@ export interface DeletePhotosResult {
 }
 
 export const PHOTO_CATEGORIES = [
-  '外借成品架照片',
-  '歸還成品架照片',
-  '歸還異常照片',
+  '外借照片',
+  '歸還照片',
+  '異常照片',
 ] as const;
 
 export type PhotoCategory = (typeof PHOTO_CATEGORIES)[number];

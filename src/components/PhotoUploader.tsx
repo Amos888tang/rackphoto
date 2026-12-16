@@ -35,9 +35,9 @@ interface PhotoUploaderProps {
 }
 
 const CATEGORY_FOLDER_DESC: Record<PhotoCategory, string> = {
-  外借成品架照片: '存至「外借成品架」',
-  歸還成品架照片: '存至「歸還成品架」',
-  歸還異常照片: '存至「異常成品架」',
+  外借照片: '存至「外借成品架」',
+  歸還照片: '存至「歸還成品架」',
+  異常照片: '存至「異常成品架」',
 };
 
 export function PhotoUploader({
@@ -297,15 +297,15 @@ export function PhotoUploader({
 
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-      <div className="mb-3 flex items-center justify-between">
+      <div className="mb-3 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-blue-700 text-xs font-bold text-white">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-700 text-xs font-bold text-white">
             3
           </span>
           <h2 className="text-base font-bold text-slate-900">拍照 / 上傳照片</h2>
         </div>
-        <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600">
-          <FolderCheck className="h-3.5 w-3.5 text-emerald-600" />
+        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1 font-mono text-base font-extrabold tracking-wide text-blue-900">
+          <FolderCheck className="h-4 w-4 shrink-0 text-emerald-600" />
           {loanNo}
         </span>
       </div>
@@ -319,9 +319,9 @@ export function PhotoUploader({
           {PHOTO_CATEGORIES.map((cat) => {
             const active = category === cat;
             let activeStyle = 'border-blue-700 bg-blue-700 text-white shadow-sm';
-            if (cat === '歸還成品架照片') {
+            if (cat === '歸還照片') {
               activeStyle = 'border-emerald-700 bg-emerald-700 text-white shadow-sm';
-            } else if (cat === '歸還異常照片') {
+            } else if (cat === '異常照片') {
               activeStyle = 'border-rose-700 bg-rose-700 text-white shadow-sm';
             }
 
@@ -349,11 +349,11 @@ export function PhotoUploader({
           })}
         </div>
         <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-          {category === '外借成品架照片' &&
-            '上傳後電腦將自動辨識架號比對本單；若辨識不符將立即警示確認。'}
-          {category === '歸還成品架照片' &&
-            '上傳後電腦將自動辨識架號比對；若與借出架號不同將自動歸類至「歸還異常照片區」並記錄 Excel。'}
-          {category === '歸還異常照片' &&
+          {category === '外借照片' &&
+            '上傳後電腦將自動掃描 QR Code 與架號（須滿完整 5 碼）；若不符或被遮擋未滿 5 碼將立即警示確認。'}
+          {category === '歸還照片' &&
+            '上傳後電腦將自動掃描 QR Code 與架號比對；若與借出架號不同將自動歸類至「異常成品架」並記錄 Excel。'}
+          {category === '異常照片' &&
             '將直接存入「異常成品架」資料夾並逐筆記錄至 D:\\成品架外借照片\\異常成品架紀錄.xlsx。'}
         </p>
       </div>
@@ -601,10 +601,10 @@ export function PhotoUploader({
                 </div>
                 <div>
                   <h1 id={warningTitleId} className="text-sm font-bold text-rose-900">
-                    外借成品架照片架號異常，請人員確認！
+                    成品架架號警示，請人員確認！
                   </h1>
                   <p className="mt-0.5 text-[11px] leading-relaxed text-rose-700">
-                    電腦比對照片中的成品架編號與外借單「{loanNo}」不符，請確認是否拿錯架子或選錯單號。
+                    照片辨識結果與外借單「{loanNo}」不符或架號未滿完整 5 碼（可能遭遮擋／反光），無法自動判定合格。
                   </p>
                 </div>
               </div>
@@ -656,18 +656,34 @@ export function PhotoUploader({
                         <p className="truncate font-mono text-[11px] font-semibold text-slate-700">
                           {wp.displayName || wp.filename}
                         </p>
-                        <p className="mt-1 text-slate-700">
-                          照片辨識架號：
-                          <span className="font-mono font-bold text-slate-900">
-                            {wp.detectedRacks?.join(', ') || '—'}
-                          </span>
-                        </p>
-                        <p className="mt-0.5 text-rose-700">
-                          不符架號：
-                          <span className="font-mono font-bold">
-                            {wp.mismatchedRacks?.join(', ') || '—'}
-                          </span>
-                        </p>
+                        {wp.ocrStatus === 'incomplete' ? (
+                          <>
+                            <p className="mt-1 text-amber-800">
+                              僅辨識到不完整架號（未滿 5 碼）：
+                              <span className="font-mono font-bold">
+                                {wp.partialRacks?.join(', ') || '—'}
+                              </span>
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-rose-700">
+                              須完整辨識出 5 碼成品架號才可判定合格，建議刪除重拍或移入異常。
+                            </p>
+                          </>
+                        ) : (
+                          <>
+                            <p className="mt-1 text-slate-700">
+                              照片辨識架號：
+                              <span className="font-mono font-bold text-slate-900">
+                                {wp.detectedRacks?.join(', ') || '—'}
+                              </span>
+                            </p>
+                            <p className="mt-0.5 text-rose-700">
+                              不符架號：
+                              <span className="font-mono font-bold">
+                                {wp.mismatchedRacks?.join(', ') || '—'}
+                              </span>
+                            </p>
+                          </>
+                        )}
                       </div>
                     </div>
 
