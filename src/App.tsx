@@ -188,7 +188,7 @@ export default function App() {
                   <h1 className="text-sm font-bold leading-tight">
                     成品架外借照片上傳{' '}
                     <span className="font-mono text-[10px] font-normal text-sky-300/80">
-                      v1216.3
+                      v1216.4
                     </span>
                   </h1>
                   <p className="text-[11px] text-slate-300">
