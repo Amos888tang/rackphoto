@@ -1,6 +1,6 @@
 /**
  * 前端行動裝置圖片智慧壓縮工具
- * - 將手機 6~12MB 原圖自動縮放至最長邊 1920px、JPEG 品質 0.82（約 300~600KB）
+ * - 將手機 6~12MB 原圖自動縮放至最長邊 1280px、JPEG 品質 0.75（約 100~180KB）
  * - 使用 createImageBitmap 優先處理 EXIF 旋轉方向，確保直拍照片不會橫躺
  */
 
@@ -10,8 +10,8 @@ export interface CompressedPhotoResult {
   compressedSize: number;
 }
 
-const MAX_DIMENSION = 1920;
-const JPEG_QUALITY = 0.82;
+const MAX_DIMENSION = 1280;
+const JPEG_QUALITY = 0.75;
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -59,9 +59,9 @@ async function decodeImage(file: File): Promise<{ width: number; height: number;
 export async function compressImageFile(file: File): Promise<CompressedPhotoResult> {
   const originalSize = file.size;
 
-  // 若本身已是小於 350KB 的合法圖片，直接原樣回傳省去重新編碼
+  // 若本身已是小於 150KB 的合法圖片，直接原樣回傳省去重新編碼
   if (
-    originalSize <= 350 * 1024 &&
+    originalSize <= 150 * 1024 &&
     ['image/jpeg', 'image/png', 'image/webp'].includes(file.type)
   ) {
     return {
