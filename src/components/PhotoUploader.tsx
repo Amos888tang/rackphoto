@@ -58,6 +58,20 @@ export function PhotoUploader({
   const [compressing, setCompressing] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [batchProgress, setBatchProgress] = useState<{ current: number; total: number }>({
+    current: 0,
+    total: 0,
+  });
+  const [itemProgress, setItemProgress] = useState<
+    Record<
+      string,
+      {
+        status: 'pending' | 'uploading' | 'analyzing' | 'done' | 'error';
+        percent: number;
+        message?: string;
+      }
+    >
+  >({});
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'warning' | 'error';
     text: string;
@@ -186,6 +200,12 @@ export function PhotoUploader({
       if (target) URL.revokeObjectURL(target.previewUrl);
       return prev.filter((q) => q.id !== id);
     });
+    setItemProgress((prev) => {
+      if (!prev[id]) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
   };
 
   const clearQueue = () => {
@@ -193,88 +213,187 @@ export function PhotoUploader({
       URL.revokeObjectURL(item.previewUrl);
     }
     setQueue([]);
+    setItemProgress({});
   };
 
   const handleUpload = async () => {
     if (queue.length === 0 || uploading) return;
 
+    const sentQueue = [...queue];
+    const total = sentQueue.length;
+    const initProgress: Record<
+      string,
+      { status: 'pending' | 'uploading' | 'analyzing' | 'done' | 'error'; percent: number; message?: string }
+    > = {};
+    for (const item of sentQueue) {
+      initProgress[item.id] = { status: 'pending', percent: 0 };
+    }
+
     setUploading(true);
-    setProgress(5);
+    setProgress(0);
+    setBatchProgress({ current: 1, total });
+    setItemProgress(initProgress);
     setFeedback(null);
     setLastOcrSummary(null);
 
-    try {
-      const sentQueue = queue.map((q) => ({ file: q.file, size: q.file.size, name: q.file.name }));
-      const result = await uploadPhotosApi({
-        loanNo,
-        files: sentQueue.map((q) => q.file),
-        category,
-        note: note.trim(),
-        onProgress: setProgress,
-      });
+    const succeededIds = new Set<string>();
+    const failedMessages: string[] = [];
+    const collectedWarnings: UploadedPhotoMeta[] = [];
+    const collectedAutoAnomalies: UploadedPhotoMeta[] = [];
+    let totalMatched = 0;
+    let totalIncomplete = 0;
+    let totalUnreadable = 0;
+    let totalWarningCount = 0;
+    let totalAutoAnomalyCount = 0;
+    let totalManualAnomalyCount = 0;
+    let latestEngineError = '';
+    let latestExcelResult: OcrUploadSummary['excelResult'] = null;
 
-      // 將手機剛上傳的壓縮圖檔直接寫入本機永久快取，免去從電腦重抓同一張圖
-      if (result.uploaded && result.uploaded.length > 0) {
-        const usedIndexes = new Set<number>();
-        await Promise.all(
-          result.uploaded.map(async (meta, idx) => {
-            let matchIdx = sentQueue.findIndex(
-              (q, qi) =>
-                !usedIndexes.has(qi) &&
-                q.size === meta.size &&
-                (!meta.originalName || q.name === meta.originalName)
+    try {
+      for (let i = 0; i < total; i++) {
+        const item = sentQueue[i];
+        setBatchProgress({ current: i + 1, total });
+        setItemProgress((prev) => ({
+          ...prev,
+          [item.id]: { status: 'uploading', percent: 2 },
+        }));
+
+        try {
+          const res = await uploadPhotosApi({
+            loanNo,
+            files: [item.file],
+            category,
+            note: note.trim(),
+            onProgress: (pct) => {
+              const clamped = Math.max(0, Math.min(99, pct));
+              setItemProgress((prev) => ({
+                ...prev,
+                [item.id]: {
+                  status: clamped >= 99 ? 'analyzing' : 'uploading',
+                  percent: clamped,
+                },
+              }));
+              setProgress(Math.min(99, Math.round(((i + clamped / 100) / total) * 100)));
+            },
+          });
+
+          if (res.uploaded && res.uploaded.length > 0) {
+            await Promise.all(
+              res.uploaded.map((meta) =>
+                putCachedPhotoBlob(loanNo, meta.filename, meta.size, item.file)
+              )
             );
-            if (matchIdx === -1 && !usedIndexes.has(idx) && sentQueue[idx]) {
-              matchIdx = idx;
-            }
-            if (matchIdx !== -1 && sentQueue[matchIdx]) {
-              usedIndexes.add(matchIdx);
-              await putCachedPhotoBlob(loanNo, meta.filename, meta.size, sentQueue[matchIdx].file);
-            }
-          })
-        );
+          }
+
+          succeededIds.add(item.id);
+          setItemProgress((prev) => ({
+            ...prev,
+            [item.id]: { status: 'done', percent: 100 },
+          }));
+          setProgress(Math.round(((i + 1) / total) * 100));
+
+          const s = res.ocrSummary;
+          if (s) {
+            totalMatched += s.matchedCount || 0;
+            totalIncomplete += s.incompleteCount || 0;
+            totalUnreadable += s.unreadableCount || 0;
+            totalWarningCount += s.warningCount || 0;
+            totalAutoAnomalyCount += s.autoAnomalyCount || 0;
+            totalManualAnomalyCount += s.manualAnomalyCount || 0;
+            if (s.warningPhotos?.length) collectedWarnings.push(...s.warningPhotos);
+            if (s.autoAnomalyPhotos?.length) collectedAutoAnomalies.push(...s.autoAnomalyPhotos);
+            if (s.engineError) latestEngineError = s.engineError;
+            if (s.excelResult) latestExcelResult = s.excelResult;
+          }
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            onAuthExpired();
+            return;
+          }
+          const errMsg = err instanceof Error ? err.message : '上傳失敗';
+          failedMessages.push(`${item.originalName}：${errMsg}`);
+          setItemProgress((prev) => ({
+            ...prev,
+            [item.id]: { status: 'error', percent: 0, message: errMsg },
+          }));
+        }
       }
 
-      clearQueue();
-      setNote('');
+      const uploadedCount = succeededIds.size;
+      const failedCount = total - uploadedCount;
 
-      const summary = result.ocrSummary ?? null;
-      setLastOcrSummary(summary);
+      if (uploadedCount > 0) {
+        setQueue((prev) => {
+          const remaining: QueuedPhoto[] = [];
+          for (const q of prev) {
+            if (succeededIds.has(q.id)) {
+              URL.revokeObjectURL(q.previewUrl);
+            } else {
+              remaining.push(q);
+            }
+          }
+          return remaining;
+        });
+        setItemProgress((prev) => {
+          const next: typeof prev = {};
+          for (const [id, val] of Object.entries(prev)) {
+            if (!succeededIds.has(id)) {
+              next[id] = val;
+            }
+          }
+          return next;
+        });
+      }
 
-      if (summary && summary.warningPhotos && summary.warningPhotos.length > 0) {
-        setWarningPhotos(summary.warningPhotos);
+      if (failedCount === 0) {
+        setNote('');
+      }
+
+      if (uploadedCount > 0) {
+        const aggregatedSummary: OcrUploadSummary = {
+          warningCount: totalWarningCount,
+          autoAnomalyCount: totalAutoAnomalyCount,
+          manualAnomalyCount: totalManualAnomalyCount,
+          matchedCount: totalMatched,
+          incompleteCount: totalIncomplete,
+          unreadableCount: totalUnreadable,
+          engineError: latestEngineError || undefined,
+          warningPhotos: collectedWarnings,
+          autoAnomalyPhotos: collectedAutoAnomalies,
+          excelResult: latestExcelResult,
+        };
+        setLastOcrSummary(aggregatedSummary);
+
+        if (collectedWarnings.length > 0) {
+          setWarningPhotos(collectedWarnings);
+        }
+
+        const baseFeedback =
+          failedCount > 0
+            ? `已成功上傳 ${uploadedCount} 張，${failedCount} 張失敗（保留於下方佇列可重試）：${failedMessages[0]}`
+            : collectedWarnings.length > 0 || totalAutoAnomalyCount > 0 || totalManualAnomalyCount > 0
+              ? `已上傳 ${uploadedCount} 張照片並完成辨識比對（含異常／待確認項目，請留意下方提示）`
+              : `已成功上傳 ${uploadedCount} 張照片並完成架號比對`;
+
         setFeedback({
-          type: 'warning',
-          text: `${result.message}（電腦路徑：D:\\成品架外借照片\\${loanNo}\\）`,
+          type:
+            failedCount > 0 || collectedWarnings.length > 0 || totalAutoAnomalyCount > 0 || totalManualAnomalyCount > 0
+              ? 'warning'
+              : 'success',
+          text: `${baseFeedback}（電腦路徑：D:\\成品架外借照片\\${loanNo}\\）`,
         });
-      } else if (
-        summary &&
-        (summary.autoAnomalyCount > 0 || summary.manualAnomalyCount > 0)
-      ) {
-        setFeedback({
-          type: 'warning',
-          text: `${result.message}（電腦路徑：D:\\成品架外借照片\\${loanNo}\\異常成品架\\）`,
-        });
+
+        onUploaded();
       } else {
         setFeedback({
-          type: 'success',
-          text: `${result.message}（電腦路徑：D:\\成品架外借照片\\${loanNo}\\）`,
+          type: 'error',
+          text: failedMessages[0] || '照片上傳失敗，請稍後重試',
         });
       }
-
-      onUploaded();
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onAuthExpired();
-        return;
-      }
-      setFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : '照片上傳失敗，請稍後重試',
-      });
     } finally {
       setUploading(false);
       setProgress(0);
+      setBatchProgress({ current: 0, total: 0 });
     }
   };
 
@@ -465,47 +584,191 @@ export function PhotoUploader({
           </div>
 
           <div className="grid grid-cols-3 gap-2">
-            {queue.map((item) => (
-              <div
-                key={item.id}
-                className="relative overflow-hidden rounded-xl border border-slate-200 bg-white"
-              >
-                <img
-                  src={item.previewUrl}
-                  alt={item.originalName}
-                  className="aspect-square w-full object-cover"
-                />
-                <button
-                  type="button"
-                  disabled={uploading}
-                  onClick={() => removeQueued(item.id)}
-                  aria-label="移除照片"
-                  className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-slate-900/75 text-white"
+            {queue.map((item, idx) => {
+              const st = itemProgress[item.id];
+              return (
+                <div
+                  key={item.id}
+                  className="relative overflow-hidden rounded-xl border border-slate-200 bg-white"
                 >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-                <div className="bg-slate-900/70 px-1.5 py-0.5 text-[10px] text-white">
-                  {formatBytes(item.compressedSize)}
+                  <img
+                    src={item.previewUrl}
+                    alt={item.originalName}
+                    className="aspect-square w-full object-cover"
+                  />
+                  <span className="absolute left-1 top-1 rounded-md bg-slate-900/75 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+                    #{idx + 1}
+                  </span>
+                  {!uploading && (
+                    <button
+                      type="button"
+                      onClick={() => removeQueued(item.id)}
+                      aria-label="移除照片"
+                      className="absolute right-1 top-1 flex h-6 w-6 items-center justify-center rounded-full bg-slate-900/75 text-white"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+
+                  {st && (
+                    <div
+                      className={`absolute inset-0 flex flex-col items-center justify-center px-1 text-center backdrop-blur-[1px] ${
+                        st.status === 'done'
+                          ? 'bg-emerald-950/55 text-white'
+                          : st.status === 'error'
+                            ? 'bg-rose-950/70 text-white'
+                            : 'bg-slate-950/55 text-white'
+                      }`}
+                    >
+                      {st.status === 'uploading' && (
+                        <>
+                          <Loader2 className="mb-1 h-4 w-4 animate-spin text-sky-300" />
+                          <span className="font-mono text-xs font-bold">{st.percent}%</span>
+                          <span className="text-[10px] text-sky-200">上傳中</span>
+                        </>
+                      )}
+                      {st.status === 'analyzing' && (
+                        <>
+                          <Loader2 className="mb-1 h-4 w-4 animate-spin text-amber-300" />
+                          <span className="text-[10px] font-bold text-amber-200">辨識中</span>
+                        </>
+                      )}
+                      {st.status === 'done' && (
+                        <>
+                          <CheckCircle2 className="mb-0.5 h-5 w-5 text-emerald-300" />
+                          <span className="text-[10px] font-bold text-emerald-200">完成</span>
+                        </>
+                      )}
+                      {st.status === 'error' && (
+                        <>
+                          <AlertTriangle className="mb-0.5 h-4 w-4 text-rose-300" />
+                          <span className="text-[10px] font-bold text-rose-200">失敗</span>
+                        </>
+                      )}
+                      {st.status === 'pending' && (
+                        <span className="text-[10px] font-medium text-slate-200">排隊中</span>
+                      )}
+                    </div>
+                  )}
+
+                  {st ? (
+                    <div className="bg-slate-900/85 px-1.5 py-1 text-[10px] text-white">
+                      <div className="mb-0.5 flex items-center justify-between">
+                        <span>{formatBytes(item.compressedSize)}</span>
+                        <span className="font-mono font-bold">
+                          {st.status === 'done'
+                            ? '100%'
+                            : st.status === 'analyzing'
+                              ? '辨識'
+                              : st.status === 'error'
+                                ? '失敗'
+                                : `${st.percent}%`}
+                        </span>
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-slate-700">
+                        <div
+                          className={`h-full transition-all duration-150 ${
+                            st.status === 'done'
+                              ? 'bg-emerald-400'
+                              : st.status === 'error'
+                                ? 'bg-rose-400'
+                                : st.status === 'analyzing'
+                                  ? 'bg-amber-400'
+                                  : 'bg-sky-400'
+                          }`}
+                          style={{
+                            width: `${
+                              st.status === 'done'
+                                ? 100
+                                : st.status === 'analyzing'
+                                  ? 100
+                                  : st.percent
+                            }%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="bg-slate-900/70 px-1.5 py-0.5 text-[10px] text-white">
+                      {formatBytes(item.compressedSize)}
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {uploading && (
-            <div className="mt-3">
-              <div className="mb-1 flex justify-between text-xs font-semibold text-blue-700">
-                <span>
-                  {progress >= 99
-                    ? '上傳完成，電腦正在自動辨識架號比對中...'
-                    : '正在上傳至公司電腦...'}
-                </span>
-                <span>{progress}%</span>
+            <div className="mt-3 space-y-2">
+              <div>
+                <div className="mb-1 flex justify-between text-xs font-semibold text-blue-700">
+                  <span>
+                    總進度（第 {batchProgress.current} / {batchProgress.total} 張）
+                  </span>
+                  <span className="font-mono">{progress}%</span>
+                </div>
+                <div className="h-2.5 w-full overflow-hidden rounded-full bg-blue-100">
+                  <div
+                    className="h-full rounded-full bg-blue-600 transition-all duration-150"
+                    style={{ width: `${progress}%` }}
+                  />
+                </div>
               </div>
-              <div className="h-2.5 w-full overflow-hidden rounded-full bg-blue-100">
-                <div
-                  className="h-full rounded-full bg-blue-600 transition-all duration-150"
-                  style={{ width: `${progress}%` }}
-                />
+
+              <div className="space-y-1.5 rounded-xl border border-slate-200 bg-white p-2.5">
+                {queue.map((item, idx) => {
+                  const st = itemProgress[item.id] ?? { status: 'pending', percent: 0 };
+                  const statusLabel =
+                    st.status === 'done'
+                      ? '上傳與辨識完成'
+                      : st.status === 'analyzing'
+                        ? '電腦辨識架號中...'
+                        : st.status === 'uploading'
+                          ? `上傳中 ${st.percent}%`
+                          : st.status === 'error'
+                            ? `失敗：${st.message || '請重試'}`
+                            : '等待上傳';
+                  const pctValue =
+                    st.status === 'done' || st.status === 'analyzing' ? 100 : st.percent;
+                  return (
+                    <div key={item.id} className="text-[11px]">
+                      <div className="mb-0.5 flex items-center justify-between gap-2">
+                        <span className="truncate font-medium text-slate-700">
+                          #{idx + 1} {item.originalName}（{formatBytes(item.compressedSize)}）
+                        </span>
+                        <span
+                          className={`shrink-0 font-mono font-semibold ${
+                            st.status === 'done'
+                              ? 'text-emerald-700'
+                              : st.status === 'error'
+                                ? 'text-rose-700'
+                                : st.status === 'analyzing'
+                                  ? 'text-amber-700'
+                                  : st.status === 'uploading'
+                                    ? 'text-blue-700'
+                                    : 'text-slate-400'
+                          }`}
+                        >
+                          {statusLabel}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                        <div
+                          className={`h-full rounded-full transition-all duration-150 ${
+                            st.status === 'done'
+                              ? 'bg-emerald-500'
+                              : st.status === 'error'
+                                ? 'bg-rose-500'
+                                : st.status === 'analyzing'
+                                  ? 'bg-amber-500'
+                                  : 'bg-blue-500'
+                          }`}
+                          style={{ width: `${pctValue}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -522,9 +785,7 @@ export function PhotoUploader({
               <UploadCloud className="h-5 w-5" />
             )}
             {uploading
-              ? progress >= 99
-                ? '電腦自動辨識比對中...'
-                : `上傳中 (${progress}%)`
+              ? `逐張上傳辨識中 (${batchProgress.current}/${batchProgress.total} · ${progress}%)`
               : `確認上傳 ${queue.length} 張（${category}）`}
           </button>
         </div>
