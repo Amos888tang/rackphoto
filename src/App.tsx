@@ -72,7 +72,7 @@ export default function App() {
       setLoansLoading(true);
       setBannerError('');
       try {
-        const list = await fetchLoansApi({ q, status, limit: 100 });
+        const list = await fetchLoansApi({ q, status, limit: 1000 });
         setLoans(list);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {

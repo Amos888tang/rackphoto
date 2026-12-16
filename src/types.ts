@@ -9,6 +9,8 @@ export interface UserProfile {
 
 export interface LoanSummary {
   fullDocNo: string;
+  releaseType?: string;
+  serialNumber?: string;
   lendDate: string;
   expectedReturnDate: string;
   vendorName: string;

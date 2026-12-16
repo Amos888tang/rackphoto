@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { ChevronRight, Image as ImageIcon, Loader2, RefreshCw, Search } from 'lucide-react';
 import type { LoanSummary } from '../types';
 
@@ -20,6 +21,41 @@ function statusBadgeClass(status: string): string {
   return 'bg-slate-100 text-slate-700 border-slate-200';
 }
 
+function parseDocNoParts(loan: LoanSummary): { prefix: string; serialNum: number; docNo: string } {
+  const docNo = (loan.fullDocNo || '').trim().toUpperCase();
+  const match = /^([A-Z]+)(\d+)(.*)$/.exec(docNo);
+  const prefix = (loan.releaseType || (match ? match[1] : docNo.slice(0, 1))).trim().toUpperCase();
+  const rawSerial = (loan.serialNumber || (match ? match[2] : docNo.slice(1))).replace(/\D/g, '');
+  const serialNum = rawSerial ? Number.parseInt(rawSerial, 10) : Number.MAX_SAFE_INTEGER;
+  return { prefix, serialNum, docNo };
+}
+
+/** 依外借單號 A、B、C 開頭 ＋ 流水號排序 */
+function compareByPrefixAndSerial(a: LoanSummary, b: LoanSummary): number {
+  const pa = parseDocNoParts(a);
+  const pb = parseDocNoParts(b);
+  const prefixCmp = pa.prefix.localeCompare(pb.prefix, 'en');
+  if (prefixCmp !== 0) return prefixCmp;
+  if (pa.serialNum !== pb.serialNum) return pa.serialNum - pb.serialNum;
+  return pa.docNo.localeCompare(pb.docNo, 'en', { numeric: true });
+}
+
+/** 依外借單號 A、B、C 開頭 ＋ 客戶 ＋ 流水號排序 */
+function compareByPrefixVendorAndSerial(a: LoanSummary, b: LoanSummary): number {
+  const pa = parseDocNoParts(a);
+  const pb = parseDocNoParts(b);
+  const prefixCmp = pa.prefix.localeCompare(pb.prefix, 'en');
+  if (prefixCmp !== 0) return prefixCmp;
+
+  const va = (a.vendorName || '').trim();
+  const vb = (b.vendorName || '').trim();
+  const vendorCmp = va.localeCompare(vb, 'zh-Hant-TW');
+  if (vendorCmp !== 0) return vendorCmp;
+
+  if (pa.serialNum !== pb.serialNum) return pa.serialNum - pb.serialNum;
+  return pa.docNo.localeCompare(pb.docNo, 'en', { numeric: true });
+}
+
 export function LoanSelector({
   loans,
   selectedDocNo,
@@ -31,6 +67,18 @@ export function LoanSelector({
   onSelectLoan,
   onRefresh,
 }: LoanSelectorProps) {
+  const isSearching = searchQuery.trim() !== '';
+
+  // 下方卡片清單（含搜尋模式）：一律依「外借單號 A/B/C 開頭 ＋ 流水號」排序
+  const listLoans = useMemo(() => {
+    return [...loans].sort(compareByPrefixAndSerial);
+  }, [loans]);
+
+  // 下拉選單：非搜尋時依「外借單號 A/B/C 開頭 ＋ 客戶 ＋ 流水號」排序；搜尋時依「外借單號 A/B/C 開頭 ＋ 流水號」排序
+  const dropdownLoans = useMemo(() => {
+    return [...loans].sort(isSearching ? compareByPrefixAndSerial : compareByPrefixVendorAndSerial);
+  }, [loans, isSearching]);
+
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
       <div className="mb-3 flex items-center justify-between">
@@ -105,32 +153,34 @@ export function LoanSelector({
             <option value="">
               {loading
                 ? '載入外借單號中...'
-                : loans.length > 0
-                  ? `— 從清單選擇外借單（共 ${loans.length} 筆）—`
+                : dropdownLoans.length > 0
+                  ? isSearching
+                    ? `— 從搜尋結果選擇（共 ${dropdownLoans.length} 筆｜依單號＋流水號）—`
+                    : `— 從清單選擇外借單（共 ${dropdownLoans.length} 筆｜依單號＋客戶＋流水號）—`
                   : '— 查無符合條件的外借單 —'}
             </option>
-            {loans.map((item) => (
+            {dropdownLoans.map((item) => (
               <option key={item.fullDocNo} value={item.fullDocNo}>
-                {item.fullDocNo}｜{item.vendorName}｜{item.lendDate}（{item.rackCount}架 / 已傳{item.photoCount}張）
+                {item.fullDocNo}｜{item.vendorName || '未填客戶'}｜{item.lendDate}（{item.rackCount}架 / 已傳{item.photoCount}張）
               </option>
             ))}
           </select>
         </div>
       </div>
 
-      {/* 卡片式快選清單（手機單手好點） */}
+      {/* 卡片式快選清單（依外借單號 A/B/C 開頭＋流水號排序） */}
       <div className="mt-3 max-h-64 space-y-2 overflow-y-auto pr-0.5">
-        {loading && loans.length === 0 ? (
+        {loading && listLoans.length === 0 ? (
           <div className="flex items-center justify-center gap-2 py-8 text-sm text-slate-500">
             <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
             正在從成品架系統載入外借單...
           </div>
-        ) : loans.length === 0 ? (
+        ) : listLoans.length === 0 ? (
           <div className="rounded-xl border border-dashed border-slate-200 py-6 text-center text-sm text-slate-500">
             查無符合條件的外借單號，請嘗試切換「全部外借單據」或修改關鍵字。
           </div>
         ) : (
-          loans.map((loan) => {
+          listLoans.map((loan) => {
             const isSelected = loan.fullDocNo === selectedDocNo;
             return (
               <button

@@ -209,7 +209,7 @@ export async function fetchLoansApi(params: {
     query: {
       q: params.q,
       status: params.status ?? 'active',
-      limit: params.limit ?? 80,
+      limit: params.limit ?? 1000,
     },
   });
   return res.loans;
