@@ -20,6 +20,7 @@ import {
 } from '../api/client';
 import type { UploadedPhotoMeta } from '../types';
 import { formatBytes } from '../utils/compressImage';
+import { getCachedPhotoBlob, pruneLoanPhotoCache } from '../utils/photoCache';
 
 interface UploadedGalleryProps {
   loanNo: string;
@@ -124,6 +125,20 @@ export function UploadedGallery({
   const confirmDialogRef = useRef<HTMLDialogElement>(null);
   const pressedOutsidePreviewRef = useRef(false);
   const autoSyncedMissingRef = useRef('');
+  const urlStoreRef = useRef<{
+    loanNo: string;
+    items: Record<string, { size: number; url: string }>;
+  }>({ loanNo: '', items: {} });
+
+  // 元件卸載時釋放所有 ObjectURL
+  useEffect(() => {
+    return () => {
+      for (const entry of Object.values(urlStoreRef.current.items)) {
+        URL.revokeObjectURL(entry.url);
+      }
+      urlStoreRef.current = { loanNo: '', items: {} };
+    };
+  }, []);
 
   const previewTitleId = useId();
   const confirmTitleId = useId();
@@ -215,32 +230,112 @@ export function UploadedGallery({
 
   useEffect(() => {
     let cancelled = false;
-    const createdUrls: string[] = [];
-    const batchKey = `${loanNo}:${photos.map((p) => p.filename).join('|')}`;
+    const batchKey = `${loanNo}:${photos.map((p) => `${p.filename}:${p.size}`).join('|')}`;
+    const photoMap = new Map(photos.map((p) => [p.filename, p]));
 
-    setBlobUrls({});
-    setFailedThumbs({});
-
-    async function loadAll() {
-      let sawMissingOnServer = false;
-      for (const photo of photos) {
-        if (cancelled) break;
-        try {
-          const url = await fetchAuthenticatedPhotoUrl(loanNo, photo.filename);
-          if (cancelled) {
-            URL.revokeObjectURL(url);
-            break;
-          }
-          createdUrls.push(url);
-          setBlobUrls((prev) => ({ ...prev, [photo.filename]: url }));
-        } catch (err) {
-          if (cancelled) break;
-          setFailedThumbs((prev) => ({ ...prev, [photo.filename]: true }));
-          if (err instanceof ApiError && err.status === 404) {
-            sawMissingOnServer = true;
-          }
+    // 若切換至不同外借單，清空前一張單的 ObjectURL；同單則保留未變動照片的 URL 避免閃爍與轉圈
+    if (urlStoreRef.current.loanNo !== loanNo) {
+      for (const entry of Object.values(urlStoreRef.current.items)) {
+        URL.revokeObjectURL(entry.url);
+      }
+      urlStoreRef.current = { loanNo, items: {} };
+    } else {
+      for (const [fn, entry] of Object.entries(urlStoreRef.current.items)) {
+        const cur = photoMap.get(fn);
+        if (!cur || (cur.size > 0 && entry.size > 0 && cur.size !== entry.size)) {
+          URL.revokeObjectURL(entry.url);
+          delete urlStoreRef.current.items[fn];
         }
       }
+    }
+
+    const buildBlobUrlMap = () => {
+      const next: Record<string, string> = {};
+      for (const [fn, entry] of Object.entries(urlStoreRef.current.items)) {
+        next[fn] = entry.url;
+      }
+      return next;
+    };
+
+    setBlobUrls(buildBlobUrlMap());
+    setFailedThumbs((prev) => {
+      const next: Record<string, boolean> = {};
+      for (const fn of Object.keys(prev)) {
+        if (photoMap.has(fn) && !urlStoreRef.current.items[fn]) {
+          next[fn] = true;
+        }
+      }
+      return next;
+    });
+
+    void pruneLoanPhotoCache(loanNo, photos);
+
+    async function loadMissing() {
+      const toResolve = photos.filter((p) => !urlStoreRef.current.items[p.filename]);
+      if (toResolve.length === 0) return;
+
+      // 第一階段：並行讀取手機本機快取（0 流量、無轉圈）
+      const cacheChecks = await Promise.all(
+        toResolve.map(async (photo) => ({
+          photo,
+          blob: await getCachedPhotoBlob(loanNo, photo.filename, photo.size),
+        }))
+      );
+      if (cancelled) return;
+
+      const uncached: UploadedPhotoMeta[] = [];
+      let addedFromCache = false;
+      for (const { photo, blob } of cacheChecks) {
+        if (blob) {
+          const url = URL.createObjectURL(blob);
+          urlStoreRef.current.items[photo.filename] = {
+            size: photo.size || blob.size,
+            url,
+          };
+          addedFromCache = true;
+        } else {
+          uncached.push(photo);
+        }
+      }
+
+      if (addedFromCache) {
+        setBlobUrls(buildBlobUrlMap());
+      }
+
+      if (uncached.length === 0) return;
+
+      // 第二階段：僅針對本機尚未快取的照片，併發（最多 4 張）向公司電腦抓取並自動寫入本機快取
+      let sawMissingOnServer = false;
+      let nextIdx = 0;
+      const concurrency = Math.min(4, uncached.length);
+
+      const worker = async () => {
+        while (!cancelled) {
+          const idx = nextIdx++;
+          if (idx >= uncached.length) break;
+          const photo = uncached[idx];
+          try {
+            const url = await fetchAuthenticatedPhotoUrl(loanNo, photo.filename, photo.size);
+            if (cancelled) {
+              URL.revokeObjectURL(url);
+              return;
+            }
+            const prev = urlStoreRef.current.items[photo.filename];
+            if (prev) URL.revokeObjectURL(prev.url);
+            urlStoreRef.current.items[photo.filename] = { size: photo.size, url };
+            setBlobUrls((cur) => ({ ...cur, [photo.filename]: url }));
+          } catch (err) {
+            if (cancelled) return;
+            setFailedThumbs((cur) => ({ ...cur, [photo.filename]: true }));
+            if (err instanceof ApiError && err.status === 404) {
+              sawMissingOnServer = true;
+            }
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
       if (!cancelled && sawMissingOnServer && autoSyncedMissingRef.current !== batchKey) {
         autoSyncedMissingRef.current = batchKey;
         await Promise.resolve(onPhotosDeleted());
@@ -248,14 +343,11 @@ export function UploadedGallery({
     }
 
     if (photos.length > 0) {
-      void loadAll();
+      void loadMissing();
     }
 
     return () => {
       cancelled = true;
-      for (const u of createdUrls) {
-        URL.revokeObjectURL(u);
-      }
     };
   }, [loanNo, photos, onPhotosDeleted]);
 

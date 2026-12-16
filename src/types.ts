@@ -37,6 +37,7 @@ export interface UploadedPhotoMeta {
   filename: string;
   displayName?: string;
   folder?: string;
+  originalName?: string;
   size: number;
   uploadedAt: string;
   uploadedBy: string;

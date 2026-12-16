@@ -6,6 +6,12 @@ import type {
   UploadResult,
   UserProfile,
 } from '../types';
+import {
+  getCachedPhotoBlob,
+  moveCachedPhoto,
+  putCachedPhotoBlob,
+  removeCachedLoanPhotos,
+} from '../utils/photoCache';
 
 const STORAGE_TOKEN_KEY = 'rackphoto_auth_token';
 const STORAGE_COMPANY_PIN_KEY = 'rackphoto_company_pin';
@@ -242,7 +248,16 @@ export async function fetchLoanDetailApi(loanNo: string): Promise<LoanDetail> {
   return res.loan;
 }
 
-export async function fetchAuthenticatedPhotoUrl(loanNo: string, filename: string): Promise<string> {
+export async function fetchAuthenticatedPhotoUrl(
+  loanNo: string,
+  filename: string,
+  size?: number
+): Promise<string> {
+  const cachedBlob = await getCachedPhotoBlob(loanNo, filename, size);
+  if (cachedBlob) {
+    return URL.createObjectURL(cachedBlob);
+  }
+
   const url = buildUrl('/api/photo.php', { loan_no: loanNo, file: filename });
   const token = getAuthToken();
   const companyPin = getCompanyPin();
@@ -254,11 +269,15 @@ export async function fetchAuthenticatedPhotoUrl(loanNo: string, filename: strin
   if (companyPin) {
     headers['X-Company-Pin'] = companyPin;
   }
-  const res = await fetch(url, { headers, cache: 'no-store' });
+  const res = await fetch(url, { headers, cache: 'default' });
   if (!res.ok) {
+    if (res.status === 404) {
+      void removeCachedLoanPhotos(loanNo, [filename]);
+    }
     throw new ApiError('載入照片縮圖失敗', res.status);
   }
   const blob = await res.blob();
+  await putCachedPhotoBlob(loanNo, filename, size ?? blob.size, blob);
   return URL.createObjectURL(blob);
 }
 
@@ -339,13 +358,22 @@ export async function deletePhotosApi(
   loanNo: string,
   filenames: string[]
 ): Promise<DeletePhotosResult> {
-  return requestJson<DeletePhotosResult>('/api/delete-photos.php', {
-    method: 'POST',
-    body: {
-      loan_no: loanNo,
-      filenames,
-    },
-  });
+  try {
+    const res = await requestJson<DeletePhotosResult>('/api/delete-photos.php', {
+      method: 'POST',
+      body: {
+        loan_no: loanNo,
+        filenames,
+      },
+    });
+    await removeCachedLoanPhotos(loanNo, res.deleted.length > 0 ? res.deleted : filenames);
+    return res;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 400) {
+      await removeCachedLoanPhotos(loanNo, filenames);
+    }
+    throw err;
+  }
 }
 
 export async function resolvePhotoCheckApi(
@@ -353,7 +381,7 @@ export async function resolvePhotoCheckApi(
   filename: string,
   decision: 'confirm_ok' | 'move_to_anomaly'
 ): Promise<ResolvePhotoCheckResult> {
-  return requestJson<ResolvePhotoCheckResult>('/api/resolve-photo-check.php', {
+  const res = await requestJson<ResolvePhotoCheckResult>('/api/resolve-photo-check.php', {
     method: 'POST',
     body: {
       loan_no: loanNo,
@@ -361,4 +389,8 @@ export async function resolvePhotoCheckApi(
       decision,
     },
   });
+  if (res.oldFilename && res.filename && res.oldFilename !== res.filename) {
+    await moveCachedPhoto(loanNo, res.oldFilename, res.filename);
+  }
+  return res;
 }

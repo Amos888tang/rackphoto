@@ -26,6 +26,7 @@ import {
   type UploadedPhotoMeta,
 } from '../types';
 import { compressImageFile, formatBytes } from '../utils/compressImage';
+import { putCachedPhotoBlob } from '../utils/photoCache';
 
 interface PhotoUploaderProps {
   loanNo: string;
@@ -100,7 +101,7 @@ export function PhotoUploader({
       for (const photo of warningPhotos) {
         if (cancelled) break;
         try {
-          const url = await fetchAuthenticatedPhotoUrl(loanNo, photo.filename);
+          const url = await fetchAuthenticatedPhotoUrl(loanNo, photo.filename, photo.size);
           if (cancelled) {
             URL.revokeObjectURL(url);
             break;
@@ -203,13 +204,36 @@ export function PhotoUploader({
     setLastOcrSummary(null);
 
     try {
+      const sentQueue = queue.map((q) => ({ file: q.file, size: q.file.size, name: q.file.name }));
       const result = await uploadPhotosApi({
         loanNo,
-        files: queue.map((q) => q.file),
+        files: sentQueue.map((q) => q.file),
         category,
         note: note.trim(),
         onProgress: setProgress,
       });
+
+      // 將手機剛上傳的壓縮圖檔直接寫入本機永久快取，免去從電腦重抓同一張圖
+      if (result.uploaded && result.uploaded.length > 0) {
+        const usedIndexes = new Set<number>();
+        await Promise.all(
+          result.uploaded.map(async (meta, idx) => {
+            let matchIdx = sentQueue.findIndex(
+              (q, qi) =>
+                !usedIndexes.has(qi) &&
+                q.size === meta.size &&
+                (!meta.originalName || q.name === meta.originalName)
+            );
+            if (matchIdx === -1 && !usedIndexes.has(idx) && sentQueue[idx]) {
+              matchIdx = idx;
+            }
+            if (matchIdx !== -1 && sentQueue[matchIdx]) {
+              usedIndexes.add(matchIdx);
+              await putCachedPhotoBlob(loanNo, meta.filename, meta.size, sentQueue[matchIdx].file);
+            }
+          })
+        );
+      }
 
       clearQueue();
       setNote('');
