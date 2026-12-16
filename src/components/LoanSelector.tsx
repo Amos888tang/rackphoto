@@ -14,6 +14,13 @@ interface LoanSelectorProps {
   onRefresh: () => void;
 }
 
+interface DropdownCustomerGroup {
+  key: string;
+  prefix: string;
+  vendorName: string;
+  items: LoanSummary[];
+}
+
 function statusBadgeClass(status: string): string {
   if (status === '借出中') return 'bg-amber-100 text-amber-800 border-amber-200';
   if (status === '部分歸還') return 'bg-sky-100 text-sky-800 border-sky-200';
@@ -40,22 +47,6 @@ function compareByPrefixAndSerial(a: LoanSummary, b: LoanSummary): number {
   return pa.docNo.localeCompare(pb.docNo, 'en', { numeric: true });
 }
 
-/** 依外借單號 A、B、C 開頭 ＋ 客戶 ＋ 流水號排序 */
-function compareByPrefixVendorAndSerial(a: LoanSummary, b: LoanSummary): number {
-  const pa = parseDocNoParts(a);
-  const pb = parseDocNoParts(b);
-  const prefixCmp = pa.prefix.localeCompare(pb.prefix, 'en');
-  if (prefixCmp !== 0) return prefixCmp;
-
-  const va = (a.vendorName || '').trim();
-  const vb = (b.vendorName || '').trim();
-  const vendorCmp = va.localeCompare(vb, 'zh-Hant-TW');
-  if (vendorCmp !== 0) return vendorCmp;
-
-  if (pa.serialNum !== pb.serialNum) return pa.serialNum - pb.serialNum;
-  return pa.docNo.localeCompare(pb.docNo, 'en', { numeric: true });
-}
-
 export function LoanSelector({
   loans,
   selectedDocNo,
@@ -69,14 +60,40 @@ export function LoanSelector({
 }: LoanSelectorProps) {
   const isSearching = searchQuery.trim() !== '';
 
-  // 下方卡片清單（含搜尋模式）：一律依「外借單號 A/B/C 開頭 ＋ 流水號」排序
+  // 下方卡片清單（含搜尋模式）：一律依「外借單號 A、B、C 開頭 ＋ 流水號」排序
   const listLoans = useMemo(() => {
     return [...loans].sort(compareByPrefixAndSerial);
   }, [loans]);
 
-  // 下拉選單：非搜尋時依「外借單號 A/B/C 開頭 ＋ 客戶 ＋ 流水號」排序；搜尋時依「外借單號 A/B/C 開頭 ＋ 流水號」排序
-  const dropdownLoans = useMemo(() => {
-    return [...loans].sort(isSearching ? compareByPrefixAndSerial : compareByPrefixVendorAndSerial);
+  // 下拉選單（未搜尋時）：依「外借單號 A、B、C 開頭 ＋ 同客戶排在一起 ＋ 同客戶的不同流水號」分組排序
+  const dropdownGroups = useMemo<DropdownCustomerGroup[]>(() => {
+    if (isSearching) return [];
+
+    const groupMap = new Map<string, DropdownCustomerGroup>();
+    for (const loan of loans) {
+      const { prefix } = parseDocNoParts(loan);
+      const vendorName = (loan.vendorName || '').trim() || '未填客戶';
+      const key = `${prefix}::${vendorName}`;
+      let group = groupMap.get(key);
+      if (!group) {
+        group = { key, prefix, vendorName, items: [] };
+        groupMap.set(key, group);
+      }
+      group.items.push(loan);
+    }
+
+    const groups = Array.from(groupMap.values());
+    for (const g of groups) {
+      g.items.sort(compareByPrefixAndSerial);
+    }
+
+    groups.sort((a, b) => {
+      const prefixCmp = a.prefix.localeCompare(b.prefix, 'en');
+      if (prefixCmp !== 0) return prefixCmp;
+      return a.vendorName.localeCompare(b.vendorName, 'zh-Hant-TW');
+    });
+
+    return groups;
   }, [loans, isSearching]);
 
   return (
@@ -153,17 +170,31 @@ export function LoanSelector({
             <option value="">
               {loading
                 ? '載入外借單號中...'
-                : dropdownLoans.length > 0
+                : loans.length > 0
                   ? isSearching
-                    ? `— 從搜尋結果選擇（共 ${dropdownLoans.length} 筆｜依單號＋流水號）—`
-                    : `— 從清單選擇外借單（共 ${dropdownLoans.length} 筆｜依單號＋客戶＋流水號）—`
+                    ? `— 搜尋結果（共 ${listLoans.length} 筆｜依單號＋流水號）—`
+                    : `— 從清單選擇外借單（共 ${loans.length} 筆｜依單號開頭＋同客戶＋流水號）—`
                   : '— 查無符合條件的外借單 —'}
             </option>
-            {dropdownLoans.map((item) => (
-              <option key={item.fullDocNo} value={item.fullDocNo}>
-                {item.fullDocNo}｜{item.vendorName || '未填客戶'}｜{item.lendDate}（{item.rackCount}架 / 已傳{item.photoCount}張）
-              </option>
-            ))}
+
+            {isSearching
+              ? listLoans.map((item) => (
+                  <option key={item.fullDocNo} value={item.fullDocNo}>
+                    {item.fullDocNo}｜{item.vendorName || '未填客戶'}｜{item.lendDate}（{item.rackCount}架 / 已傳{item.photoCount}張）
+                  </option>
+                ))
+              : dropdownGroups.map((group) => (
+                  <optgroup
+                    key={group.key}
+                    label={`${group.prefix} 開頭｜${group.vendorName}（${group.items.length} 筆）`}
+                  >
+                    {group.items.map((item) => (
+                      <option key={item.fullDocNo} value={item.fullDocNo}>
+                        {item.fullDocNo}｜{item.vendorName || '未填客戶'}｜{item.lendDate}（{item.rackCount}架 / 已傳{item.photoCount}張）
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
           </select>
         </div>
       </div>
