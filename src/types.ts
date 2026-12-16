@@ -35,12 +35,20 @@ export interface RackItem {
 
 export interface UploadedPhotoMeta {
   filename: string;
+  displayName?: string;
+  folder?: string;
   size: number;
   uploadedAt: string;
   uploadedBy: string;
   empNo: string;
   category: string;
+  originalCategory?: string;
   note: string;
+  ocrStatus?: 'matched' | 'mismatch' | 'unreadable' | '';
+  detectedRacks?: string[];
+  matchedRacks?: string[];
+  mismatchedRacks?: string[];
+  checkStatus?: string;
 }
 
 export interface LoanDetail {
@@ -72,14 +80,48 @@ export interface QueuedPhoto {
   previewUrl: string;
 }
 
+export interface ExcelWriteResult {
+  status: string;
+  excelPath?: string;
+  appended?: number;
+  totalRows?: number;
+  pending?: number;
+  message?: string;
+}
+
+export interface OcrUploadSummary {
+  warningCount: number;
+  autoAnomalyCount: number;
+  manualAnomalyCount: number;
+  matchedCount: number;
+  unreadableCount: number;
+  engineError?: string;
+  warningPhotos: UploadedPhotoMeta[];
+  autoAnomalyPhotos: UploadedPhotoMeta[];
+  excelResult?: ExcelWriteResult | null;
+}
+
 export interface UploadResult {
   status: 'success' | 'error';
   message: string;
   loanNo?: string;
   uploadedCount?: number;
   failedCount?: number;
+  uploaded?: UploadedPhotoMeta[];
   totalPhotos?: number;
+  expectedRacks?: string[];
+  ocrSummary?: OcrUploadSummary;
   failed?: Array<{ originalName: string; reason: string }>;
+}
+
+export interface ResolvePhotoCheckResult {
+  status: 'success' | 'error';
+  message: string;
+  loanNo: string;
+  filename: string;
+  oldFilename?: string;
+  decision: 'confirm_ok' | 'move_to_anomaly';
+  excelResult?: ExcelWriteResult | null;
 }
 
 export interface DeletePhotosResult {
@@ -94,9 +136,9 @@ export interface DeletePhotosResult {
 }
 
 export const PHOTO_CATEGORIES = [
-  '裝車照',
-  '簽收單',
-  '成品架號',
-  '歸還確認',
-  '異常紀錄',
+  '外借成品架照片',
+  '歸還成品架照片',
+  '歸還異常照片',
 ] as const;
+
+export type PhotoCategory = (typeof PHOTO_CATEGORIES)[number];

@@ -1,4 +1,11 @@
-import type { DeletePhotosResult, LoanDetail, LoanSummary, UploadResult, UserProfile } from '../types';
+import type {
+  DeletePhotosResult,
+  LoanDetail,
+  LoanSummary,
+  ResolvePhotoCheckResult,
+  UploadResult,
+  UserProfile,
+} from '../types';
 
 const STORAGE_TOKEN_KEY = 'rackphoto_auth_token';
 const STORAGE_COMPANY_PIN_KEY = 'rackphoto_company_pin';
@@ -324,6 +331,21 @@ export async function deletePhotosApi(
     body: {
       loan_no: loanNo,
       filenames,
+    },
+  });
+}
+
+export async function resolvePhotoCheckApi(
+  loanNo: string,
+  filename: string,
+  decision: 'confirm_ok' | 'move_to_anomaly'
+): Promise<ResolvePhotoCheckResult> {
+  return requestJson<ResolvePhotoCheckResult>('/api/resolve-photo-check.php', {
+    method: 'POST',
+    body: {
+      loan_no: loanNo,
+      filename,
+      decision,
     },
   });
 }

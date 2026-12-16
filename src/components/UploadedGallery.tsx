@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -9,18 +9,29 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { ApiError, deletePhotosApi, fetchAuthenticatedPhotoUrl } from '../api/client';
+import {
+  ApiError,
+  deletePhotosApi,
+  fetchAuthenticatedPhotoUrl,
+  resolvePhotoCheckApi,
+} from '../api/client';
 import type { UploadedPhotoMeta } from '../types';
 import { formatBytes } from '../utils/compressImage';
 
 interface UploadedGalleryProps {
   loanNo: string;
+  expectedRacks?: string[];
   photos: UploadedPhotoMeta[];
   onPhotosDeleted: () => void;
   onAuthExpired: () => void;
 }
 
-function isPointerOutside(e: React.PointerEvent<HTMLDialogElement>, dialog: HTMLDialogElement): boolean {
+type GalleryTab = 'all' | '外借成品架' | '歸還成品架' | '異常成品架';
+
+function isPointerOutside(
+  e: React.PointerEvent<HTMLDialogElement>,
+  dialog: HTMLDialogElement
+): boolean {
   const rect = dialog.getBoundingClientRect();
   return (
     e.clientX < rect.left ||
@@ -30,19 +41,46 @@ function isPointerOutside(e: React.PointerEvent<HTMLDialogElement>, dialog: HTML
   );
 }
 
+function getPhotoBucket(photo: UploadedPhotoMeta): '外借成品架' | '歸還成品架' | '異常成品架' | '' {
+  if (photo.folder === '外借成品架' || photo.category === '外借成品架照片') return '外借成品架';
+  if (photo.folder === '歸還成品架' || photo.category === '歸還成品架照片') return '歸還成品架';
+  if (
+    photo.folder === '異常成品架' ||
+    photo.category === '歸還異常照片' ||
+    photo.category === '異常紀錄'
+  ) {
+    return '異常成品架';
+  }
+  return '';
+}
+
+function getCategoryBadgeClass(photo: UploadedPhotoMeta): string {
+  const bucket = getPhotoBucket(photo);
+  if (bucket === '異常成品架') return 'bg-rose-700/90 text-white';
+  if (bucket === '歸還成品架') return 'bg-emerald-700/90 text-white';
+  if (bucket === '外借成品架') return 'bg-blue-700/90 text-white';
+  return 'bg-slate-900/75 text-white';
+}
+
 export function UploadedGallery({
   loanNo,
+  expectedRacks = [],
   photos,
   onPhotosDeleted,
   onAuthExpired,
 }: UploadedGalleryProps) {
   const [blobUrls, setBlobUrls] = useState<Record<string, string>>({});
+  const [activeTab, setActiveTab] = useState<GalleryTab>('all');
   const [previewPhoto, setPreviewPhoto] = useState<UploadedPhotoMeta | null>(null);
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
   const [confirmTargets, setConfirmTargets] = useState<string[] | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [resolving, setResolving] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    type: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
 
   const previewDialogRef = useRef<HTMLDialogElement>(null);
   const confirmDialogRef = useRef<HTMLDialogElement>(null);
@@ -51,8 +89,8 @@ export function UploadedGallery({
   const previewTitleId = useId();
   const confirmTitleId = useId();
 
-  // 切換外借單號時重設選取與提示狀態
   useEffect(() => {
+    setActiveTab('all');
     setSelectionMode(false);
     setSelectedFiles([]);
     setConfirmTargets(null);
@@ -60,7 +98,6 @@ export function UploadedGallery({
     setFeedback(null);
   }, [loanNo]);
 
-  // 照片清單更新時移除已不存在的勾選項目
   useEffect(() => {
     const existing = new Set(photos.map((p) => p.filename));
     setSelectedFiles((prev) => prev.filter((name) => existing.has(name)));
@@ -104,7 +141,6 @@ export function UploadedGallery({
     };
   }, [loanNo, photos]);
 
-  // 控制大圖預覽 dialog 開關
   useEffect(() => {
     const dialog = previewDialogRef.current;
     if (!dialog) return;
@@ -115,7 +151,6 @@ export function UploadedGallery({
     }
   }, [previewPhoto]);
 
-  // 控制刪除確認 dialog 開關
   useEffect(() => {
     const dialog = confirmDialogRef.current;
     if (!dialog) return;
@@ -126,6 +161,25 @@ export function UploadedGallery({
     }
   }, [confirmTargets]);
 
+  const tabCounts = useMemo(() => {
+    const counts = {
+      all: photos.length,
+      外借成品架: 0,
+      歸還成品架: 0,
+      異常成品架: 0,
+    };
+    for (const p of photos) {
+      const bucket = getPhotoBucket(p);
+      if (bucket) counts[bucket]++;
+    }
+    return counts;
+  }, [photos]);
+
+  const filteredPhotos = useMemo(() => {
+    if (activeTab === 'all') return photos;
+    return photos.filter((p) => getPhotoBucket(p) === activeTab);
+  }, [photos, activeTab]);
+
   const toggleFileSelection = (filename: string) => {
     setSelectedFiles((prev) =>
       prev.includes(filename) ? prev.filter((f) => f !== filename) : [...prev, filename]
@@ -133,10 +187,16 @@ export function UploadedGallery({
   };
 
   const handleToggleAll = () => {
-    if (selectedFiles.length === photos.length) {
-      setSelectedFiles([]);
+    const targetNames = filteredPhotos.map((p) => p.filename);
+    const allInTabSelected =
+      targetNames.length > 0 && targetNames.every((name) => selectedFiles.includes(name));
+
+    if (allInTabSelected) {
+      const removeSet = new Set(targetNames);
+      setSelectedFiles((prev) => prev.filter((f) => !removeSet.has(f)));
     } else {
-      setSelectedFiles(photos.map((p) => p.filename));
+      const merged = new Set([...selectedFiles, ...targetNames]);
+      setSelectedFiles(Array.from(merged));
     }
   };
 
@@ -183,7 +243,41 @@ export function UploadedGallery({
     }
   };
 
-  const allSelected = photos.length > 0 && selectedFiles.length === photos.length;
+  const handleResolvePendingPhoto = async (
+    photo: UploadedPhotoMeta,
+    decision: 'confirm_ok' | 'move_to_anomaly'
+  ) => {
+    if (resolving) return;
+    setResolving(true);
+    setFeedback(null);
+
+    try {
+      const res = await resolvePhotoCheckApi(loanNo, photo.filename, decision);
+      setPreviewPhoto(null);
+      setFeedback({
+        type: decision === 'move_to_anomaly' ? 'warning' : 'success',
+        text: res.message,
+      });
+      onPhotosDeleted();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setPreviewPhoto(null);
+        onAuthExpired();
+        return;
+      }
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '更新異常確認狀態失敗',
+      });
+    } finally {
+      setResolving(false);
+    }
+  };
+
+  const allInViewSelected =
+    filteredPhotos.length > 0 && filteredPhotos.every((p) => selectedFiles.includes(p.filename));
+  const pendingConfirmCount = photos.filter((p) => p.checkStatus === 'pending_confirm').length;
+  const normalizedExpected = expectedRacks.filter((r) => r && r !== '無號碼');
 
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -213,6 +307,50 @@ export function UploadedGallery({
         </div>
       </div>
 
+      {/* 三分類資料夾分區切換 */}
+      {photos.length > 0 && (
+        <div className="mb-3 flex flex-wrap gap-1.5">
+          {(
+            [
+              { id: 'all', label: `全部 (${tabCounts.all})` },
+              { id: '外借成品架', label: `外借成品架 (${tabCounts.外借成品架})` },
+              { id: '歸還成品架', label: `歸還成品架 (${tabCounts.歸還成品架})` },
+              { id: '異常成品架', label: `歸還異常照片區 (${tabCounts.異常成品架})` },
+            ] as Array<{ id: GalleryTab; label: string }>
+          ).map((tab) => {
+            const active = activeTab === tab.id;
+            const isAnomalyTab = tab.id === '異常成品架';
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
+                  active
+                    ? isAnomalyTab
+                      ? 'bg-rose-700 text-white'
+                      : 'bg-slate-900 text-white'
+                    : isAnomalyTab && tabCounts.異常成品架 > 0
+                      ? 'bg-rose-50 text-rose-700 ring-1 ring-rose-200'
+                      : 'bg-slate-100 text-slate-600 active:bg-slate-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {pendingConfirmCount > 0 && (
+        <div className="mb-3 flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+          <span>
+            尚有 {pendingConfirmCount} 張「外借成品架照片」辨識架號不符待確認，請點擊照片預覽並選擇處置。
+          </span>
+        </div>
+      )}
+
       {/* 多選刪除操作列 */}
       {selectionMode && photos.length > 0 && (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2.5">
@@ -222,10 +360,10 @@ export function UploadedGallery({
               onClick={handleToggleAll}
               className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 active:bg-slate-100"
             >
-              {allSelected ? '取消全選' : '全選'}
+              {allInViewSelected ? '取消全選' : '全選本區'}
             </button>
             <span className="text-xs font-semibold text-slate-700">
-              已選 {selectedFiles.length} / {photos.length} 張
+              已選 {selectedFiles.length} 張
             </span>
           </div>
 
@@ -257,13 +395,19 @@ export function UploadedGallery({
           className={`mb-3 flex items-start gap-2 rounded-xl border p-3 text-xs font-medium ${
             feedback.type === 'success'
               ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-              : 'border-rose-200 bg-rose-50 text-rose-800'
+              : feedback.type === 'warning'
+                ? 'border-amber-300 bg-amber-50 text-amber-900'
+                : 'border-rose-200 bg-rose-50 text-rose-800'
           }`}
         >
           {feedback.type === 'success' ? (
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
           ) : (
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+            <AlertTriangle
+              className={`mt-0.5 h-4 w-4 shrink-0 ${
+                feedback.type === 'warning' ? 'text-amber-600' : 'text-rose-600'
+              }`}
+            />
           )}
           <span className="break-all leading-relaxed">{feedback.text}</span>
         </div>
@@ -274,14 +418,20 @@ export function UploadedGallery({
           <ImageIcon className="mb-2 h-8 w-8 text-slate-300" />
           <p className="text-sm font-medium text-slate-500">此外借單尚未上傳任何照片</p>
           <p className="mt-0.5 text-xs text-slate-400">
-            上傳後會自動建立電腦資料夾並顯示於此
+            上傳後會自動建立電腦三分類資料夾並顯示於此
           </p>
+        </div>
+      ) : filteredPhotos.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 py-6 text-center">
+          <p className="text-xs font-medium text-slate-500">此分類目前尚無照片</p>
         </div>
       ) : (
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-          {photos.map((photo) => {
+          {filteredPhotos.map((photo) => {
             const imgUrl = blobUrls[photo.filename];
             const isSelected = selectedFiles.includes(photo.filename);
+            const isPendingConfirm = photo.checkStatus === 'pending_confirm';
+            const isAutoAnomaly = photo.checkStatus === 'auto_anomaly';
 
             return (
               <button
@@ -298,14 +448,16 @@ export function UploadedGallery({
                 className={`group overflow-hidden rounded-xl border text-left transition active:scale-[0.98] ${
                   selectionMode && isSelected
                     ? 'border-rose-600 bg-rose-50/60 ring-2 ring-rose-500/40'
-                    : 'border-slate-200 bg-slate-50'
+                    : isPendingConfirm
+                      ? 'border-amber-400 bg-amber-50/40 ring-1 ring-amber-300'
+                      : 'border-slate-200 bg-slate-50'
                 }`}
               >
                 <div className="relative aspect-[4/3] w-full bg-slate-200">
                   {imgUrl ? (
                     <img
                       src={imgUrl}
-                      alt={photo.filename}
+                      alt={photo.displayName || photo.filename}
                       loading="lazy"
                       className={`h-full w-full object-cover transition ${
                         selectionMode && isSelected ? 'opacity-85' : ''
@@ -318,10 +470,26 @@ export function UploadedGallery({
                   )}
 
                   {photo.category ? (
-                    <span className="absolute left-1.5 top-1.5 rounded-md bg-slate-900/75 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                    <span
+                      className={`absolute left-1.5 top-1.5 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${getCategoryBadgeClass(
+                        photo
+                      )}`}
+                    >
                       {photo.category}
                     </span>
                   ) : null}
+
+                  {isPendingConfirm && !selectionMode && (
+                    <span className="absolute bottom-1.5 left-1.5 rounded-md bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white shadow">
+                      架號待確認
+                    </span>
+                  )}
+
+                  {isAutoAnomaly && !selectionMode && (
+                    <span className="absolute bottom-1.5 left-1.5 rounded-md bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white shadow">
+                      自動判定異常
+                    </span>
+                  )}
 
                   {selectionMode && (
                     <span
@@ -343,6 +511,15 @@ export function UploadedGallery({
                   <p className="mt-0.5 truncate text-[10px] text-slate-500">
                     {photo.uploadedAt}
                   </p>
+                  {photo.detectedRacks && photo.detectedRacks.length > 0 ? (
+                    <p
+                      className={`mt-0.5 truncate font-mono text-[10px] font-semibold ${
+                        photo.ocrStatus === 'mismatch' ? 'text-rose-700' : 'text-emerald-700'
+                      }`}
+                    >
+                      辨識：{photo.detectedRacks.join(', ')}
+                    </p>
+                  ) : null}
                   {photo.note ? (
                     <p className="mt-0.5 truncate text-[10px] text-blue-700">{photo.note}</p>
                   ) : null}
@@ -353,14 +530,14 @@ export function UploadedGallery({
         </div>
       )}
 
-      {/* 原生 dialog 照片大圖預覽（支援 Esc / 點擊外部關閉） */}
+      {/* 原生 dialog 照片大圖預覽 */}
       <dialog
         ref={previewDialogRef}
         aria-labelledby={previewTitleId}
         {...({ closedby: 'any' } as Record<string, string>)}
         onCancel={(e) => {
           e.preventDefault();
-          setPreviewPhoto(null);
+          if (!resolving) setPreviewPhoto(null);
         }}
         onPointerDown={(e) => {
           const dialog = previewDialogRef.current;
@@ -368,7 +545,7 @@ export function UploadedGallery({
         }}
         onPointerUp={(e) => {
           const dialog = previewDialogRef.current;
-          if (dialog && pressedOutsidePreviewRef.current && isPointerOutside(e, dialog)) {
+          if (!resolving && dialog && pressedOutsidePreviewRef.current && isPointerOutside(e, dialog)) {
             setPreviewPhoto(null);
           }
           pressedOutsidePreviewRef.current = false;
@@ -380,9 +557,10 @@ export function UploadedGallery({
             <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
               <div className="min-w-0 pr-2">
                 <h1 id={previewTitleId} className="truncate font-mono text-xs font-semibold text-slate-200">
-                  {previewPhoto.filename}
+                  {previewPhoto.displayName || previewPhoto.filename}
                 </h1>
                 <p className="text-[11px] text-slate-400">
+                  {previewPhoto.folder ? `${previewPhoto.folder}/ · ` : ''}
                   {previewPhoto.uploadedAt} · {formatBytes(previewPhoto.size)}
                 </p>
               </div>
@@ -400,13 +578,41 @@ export function UploadedGallery({
               {blobUrls[previewPhoto.filename] ? (
                 <img
                   src={blobUrls[previewPhoto.filename]}
-                  alt={previewPhoto.filename}
-                  className="max-h-[64dvh] w-auto rounded-lg object-contain"
+                  alt={previewPhoto.displayName || previewPhoto.filename}
+                  className="max-h-[58dvh] w-auto rounded-lg object-contain"
                 />
               ) : (
                 <Loader2 className="my-12 h-8 w-8 animate-spin text-slate-400" />
               )}
             </div>
+
+            {/* 待確認異常處置列（外借成品架照片異常時） */}
+            {previewPhoto.checkStatus === 'pending_confirm' && (
+              <div className="border-t border-amber-500/40 bg-amber-950/90 px-4 py-3 text-xs">
+                <p className="font-bold text-amber-200">
+                  外借架號辨識不符（辨識：{previewPhoto.detectedRacks?.join(', ') || '—'} ｜ 實際借出：
+                  {normalizedExpected.length > 0 ? normalizedExpected.join(', ') : '無號碼'}）
+                </p>
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={resolving}
+                    onClick={() => handleResolvePendingPhoto(previewPhoto, 'move_to_anomaly')}
+                    className="rounded-lg bg-amber-600 px-2.5 py-2 font-bold text-white active:bg-amber-700 disabled:opacity-50"
+                  >
+                    移入異常＋記 Excel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={resolving}
+                    onClick={() => handleResolvePendingPhoto(previewPhoto, 'confirm_ok')}
+                    className="rounded-lg bg-emerald-600 px-2.5 py-2 font-bold text-white active:bg-emerald-700 disabled:opacity-50"
+                  >
+                    確認無誤保留
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="flex items-center justify-between gap-3 border-t border-slate-800 bg-slate-900 px-4 py-3 text-xs text-slate-300">
               <div className="min-w-0 flex-1">
@@ -419,6 +625,14 @@ export function UploadedGallery({
                     </span>
                   )}
                 </div>
+                {previewPhoto.detectedRacks && previewPhoto.detectedRacks.length > 0 && (
+                  <p className="mt-1 font-mono text-[11px] text-emerald-300">
+                    電腦辨識架號：{previewPhoto.detectedRacks.join(', ')}
+                    {previewPhoto.mismatchedRacks && previewPhoto.mismatchedRacks.length > 0
+                      ? `（不符：${previewPhoto.mismatchedRacks.join(', ')}）`
+                      : ''}
+                  </p>
+                )}
                 {previewPhoto.note && (
                   <p className="mt-1 truncate text-sky-300">備註：{previewPhoto.note}</p>
                 )}
@@ -437,7 +651,7 @@ export function UploadedGallery({
         )}
       </dialog>
 
-      {/* 原生 dialog 同步刪除確認視窗（安全選項「取消」預設聚焦） */}
+      {/* 原生 dialog 同步刪除確認視窗 */}
       <dialog
         ref={confirmDialogRef}
         aria-labelledby={confirmTitleId}

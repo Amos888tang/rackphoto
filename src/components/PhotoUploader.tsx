@@ -1,42 +1,127 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   CheckCircle2,
   FolderCheck,
   Images,
+  Info,
   Loader2,
   Trash2,
   UploadCloud,
   X,
 } from 'lucide-react';
-import { ApiError, uploadPhotosApi } from '../api/client';
-import { PHOTO_CATEGORIES, type QueuedPhoto } from '../types';
+import {
+  ApiError,
+  deletePhotosApi,
+  fetchAuthenticatedPhotoUrl,
+  resolvePhotoCheckApi,
+  uploadPhotosApi,
+} from '../api/client';
+import {
+  PHOTO_CATEGORIES,
+  type OcrUploadSummary,
+  type PhotoCategory,
+  type QueuedPhoto,
+  type UploadedPhotoMeta,
+} from '../types';
 import { compressImageFile, formatBytes } from '../utils/compressImage';
 
 interface PhotoUploaderProps {
   loanNo: string;
+  expectedRacks?: string[];
   onUploaded: () => void;
   onAuthExpired: () => void;
 }
 
-export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUploaderProps) {
+const CATEGORY_FOLDER_DESC: Record<PhotoCategory, string> = {
+  外借成品架照片: '存至「外借成品架」',
+  歸還成品架照片: '存至「歸還成品架」',
+  歸還異常照片: '存至「異常成品架」',
+};
+
+export function PhotoUploader({
+  loanNo,
+  expectedRacks = [],
+  onUploaded,
+  onAuthExpired,
+}: PhotoUploaderProps) {
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
+  const warningDialogRef = useRef<HTMLDialogElement>(null);
+  const warningTitleId = useId();
 
-  const [category, setCategory] = useState<string>(PHOTO_CATEGORIES[0]);
+  const [category, setCategory] = useState<PhotoCategory>(PHOTO_CATEGORIES[0]);
   const [note, setNote] = useState('');
   const [queue, setQueue] = useState<QueuedPhoto[]>([]);
   const [compressing, setCompressing] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{
+    type: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
+  const [lastOcrSummary, setLastOcrSummary] = useState<OcrUploadSummary | null>(null);
 
-  // 切換外借單號時重置成功提示
+  // 「外借成品架照片」辨識異常待確認清單
+  const [warningPhotos, setWarningPhotos] = useState<UploadedPhotoMeta[]>([]);
+  const [warningThumbs, setWarningThumbs] = useState<Record<string, string>>({});
+  const [resolvingFile, setResolvingFile] = useState<string | null>(null);
+
+  const normalizedExpectedRacks = expectedRacks.filter((r) => r && r !== '無號碼');
+
   useEffect(() => {
     setFeedback(null);
+    setLastOcrSummary(null);
+    setWarningPhotos([]);
   }, [loanNo]);
 
-  // 元件卸載時釋放所有預覽 Object URL
+  // 控制異常確認原生 dialog 開關
+  useEffect(() => {
+    const dialog = warningDialogRef.current;
+    if (!dialog) return;
+    if (warningPhotos.length > 0) {
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [warningPhotos]);
+
+  // 載入警示視窗內照片的授權縮圖
+  useEffect(() => {
+    if (warningPhotos.length === 0) {
+      setWarningThumbs({});
+      return;
+    }
+    let cancelled = false;
+    const urls: string[] = [];
+
+    async function loadThumbs() {
+      for (const photo of warningPhotos) {
+        if (cancelled) break;
+        try {
+          const url = await fetchAuthenticatedPhotoUrl(loanNo, photo.filename);
+          if (cancelled) {
+            URL.revokeObjectURL(url);
+            break;
+          }
+          urls.push(url);
+          setWarningThumbs((prev) => ({ ...prev, [photo.filename]: url }));
+        } catch {
+          // 縮圖失敗不影響確認操作
+        }
+      }
+    }
+    loadThumbs();
+
+    return () => {
+      cancelled = true;
+      for (const u of urls) {
+        URL.revokeObjectURL(u);
+      }
+    };
+  }, [loanNo, warningPhotos]);
+
   const queueRef = useRef<QueuedPhoto[]>(queue);
   queueRef.current = queue;
   useEffect(() => {
@@ -51,6 +136,7 @@ export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUpload
     if (!fileList || fileList.length === 0) return;
 
     setFeedback(null);
+    setLastOcrSummary(null);
     setCompressing(true);
 
     const picked = Array.from(fileList);
@@ -58,7 +144,10 @@ export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUpload
 
     try {
       for (const rawFile of picked) {
-        if (!rawFile.type.startsWith('image/') && !/\.(jpe?g|png|webp|heic|heif)$/i.test(rawFile.name)) {
+        if (
+          !rawFile.type.startsWith('image/') &&
+          !/\.(jpe?g|png|webp|heic|heif)$/i.test(rawFile.name)
+        ) {
           continue;
         }
         const compressed = await compressImageFile(rawFile);
@@ -111,6 +200,7 @@ export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUpload
     setUploading(true);
     setProgress(5);
     setFeedback(null);
+    setLastOcrSummary(null);
 
     try {
       const result = await uploadPhotosApi({
@@ -123,10 +213,31 @@ export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUpload
 
       clearQueue();
       setNote('');
-      setFeedback({
-        type: 'success',
-        text: `${result.message}（電腦路徑：D:\\成品架外借照片\\${loanNo}\\）`,
-      });
+
+      const summary = result.ocrSummary ?? null;
+      setLastOcrSummary(summary);
+
+      if (summary && summary.warningPhotos && summary.warningPhotos.length > 0) {
+        setWarningPhotos(summary.warningPhotos);
+        setFeedback({
+          type: 'warning',
+          text: `${result.message}（電腦路徑：D:\\成品架外借照片\\${loanNo}\\）`,
+        });
+      } else if (
+        summary &&
+        (summary.autoAnomalyCount > 0 || summary.manualAnomalyCount > 0)
+      ) {
+        setFeedback({
+          type: 'warning',
+          text: `${result.message}（電腦路徑：D:\\成品架外借照片\\${loanNo}\\異常成品架\\）`,
+        });
+      } else {
+        setFeedback({
+          type: 'success',
+          text: `${result.message}（電腦路徑：D:\\成品架外借照片\\${loanNo}\\）`,
+        });
+      }
+
       onUploaded();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -140,6 +251,45 @@ export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUpload
     } finally {
       setUploading(false);
       setProgress(0);
+    }
+  };
+
+  const handleResolveWarning = async (
+    filename: string,
+    action: 'delete' | 'move_to_anomaly' | 'confirm_ok'
+  ) => {
+    if (resolvingFile) return;
+    setResolvingFile(filename);
+
+    try {
+      if (action === 'delete') {
+        await deletePhotosApi(loanNo, [filename]);
+        setFeedback({
+          type: 'success',
+          text: '已刪除異常外借照片，請重新拍攝正確成品架後上傳。',
+        });
+      } else {
+        const res = await resolvePhotoCheckApi(loanNo, filename, action);
+        setFeedback({
+          type: action === 'move_to_anomaly' ? 'warning' : 'success',
+          text: res.message,
+        });
+      }
+
+      setWarningPhotos((prev) => prev.filter((p) => p.filename !== filename));
+      onUploaded();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setWarningPhotos([]);
+        onAuthExpired();
+        return;
+      }
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '處置異常照片失敗，請稍後再試',
+      });
+    } finally {
+      setResolvingFile(null);
     }
   };
 
@@ -160,28 +310,52 @@ export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUpload
         </span>
       </div>
 
-      {/* 照片分類標籤 */}
+      {/* 三大照片分類選擇 */}
       <div className="mb-3">
-        <p className="mb-1.5 text-xs font-semibold text-slate-600">照片分類</p>
-        <div className="flex flex-wrap gap-1.5">
+        <div className="mb-1.5 flex items-center justify-between">
+          <p className="text-xs font-semibold text-slate-600">照片分類（電腦自動建立對應資料夾並辨識架號）</p>
+        </div>
+        <div className="grid grid-cols-3 gap-2">
           {PHOTO_CATEGORIES.map((cat) => {
             const active = category === cat;
+            let activeStyle = 'border-blue-700 bg-blue-700 text-white shadow-sm';
+            if (cat === '歸還成品架照片') {
+              activeStyle = 'border-emerald-700 bg-emerald-700 text-white shadow-sm';
+            } else if (cat === '歸還異常照片') {
+              activeStyle = 'border-rose-700 bg-rose-700 text-white shadow-sm';
+            }
+
             return (
               <button
                 key={cat}
                 type="button"
                 onClick={() => setCategory(cat)}
-                className={`rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                className={`flex flex-col items-center justify-center rounded-xl border px-2 py-2.5 text-center transition ${
                   active
-                    ? 'bg-blue-700 text-white shadow-sm'
-                    : 'bg-slate-100 text-slate-700 active:bg-slate-200'
+                    ? activeStyle
+                    : 'border-slate-200 bg-slate-50 text-slate-700 active:bg-slate-100'
                 }`}
               >
-                {cat}
+                <span className="text-xs font-bold leading-tight">{cat}</span>
+                <span
+                  className={`mt-0.5 text-[10px] ${
+                    active ? 'text-white/85' : 'text-slate-400'
+                  }`}
+                >
+                  {CATEGORY_FOLDER_DESC[cat]}
+                </span>
               </button>
             );
           })}
         </div>
+        <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
+          {category === '外借成品架照片' &&
+            '上傳後電腦將自動辨識架號比對本單；若辨識不符將立即警示確認。'}
+          {category === '歸還成品架照片' &&
+            '上傳後電腦將自動辨識架號比對；若與借出架號不同將自動歸類至「歸還異常照片區」並記錄 Excel。'}
+          {category === '歸還異常照片' &&
+            '將直接存入「異常成品架」資料夾並逐筆記錄至 D:\\成品架外借照片\\異常成品架紀錄.xlsx。'}
+        </p>
       </div>
 
       {/* 選填備註 */}
@@ -195,7 +369,7 @@ export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUpload
           maxLength={200}
           value={note}
           onChange={(e) => setNote(e.target.value)}
-          placeholder="例如：客戶簽收單、車尾架號確認、外觀異常..."
+          placeholder="例如：客戶簽收單、車尾架號確認、外觀破損或少回說明..."
           className="h-10 w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-sm text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600/20"
         />
       </div>
@@ -296,7 +470,11 @@ export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUpload
           {uploading && (
             <div className="mt-3">
               <div className="mb-1 flex justify-between text-xs font-semibold text-blue-700">
-                <span>正在上傳至公司電腦...</span>
+                <span>
+                  {progress >= 99
+                    ? '上傳完成，電腦正在自動辨識架號比對中...'
+                    : '正在上傳至公司電腦...'}
+                </span>
                 <span>{progress}%</span>
               </div>
               <div className="h-2.5 w-full overflow-hidden rounded-full bg-blue-100">
@@ -319,7 +497,11 @@ export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUpload
             ) : (
               <UploadCloud className="h-5 w-5" />
             )}
-            {uploading ? `上傳中 (${progress}%)` : `確認上傳 ${queue.length} 張照片`}
+            {uploading
+              ? progress >= 99
+                ? '電腦自動辨識比對中...'
+                : `上傳中 (${progress}%)`
+              : `確認上傳 ${queue.length} 張（${category}）`}
           </button>
         </div>
       )}
@@ -331,15 +513,213 @@ export function PhotoUploader({ loanNo, onUploaded, onAuthExpired }: PhotoUpload
           className={`mt-3 flex items-start gap-2 rounded-xl border p-3 text-xs font-medium ${
             feedback.type === 'success'
               ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-              : 'border-rose-200 bg-rose-50 text-rose-800'
+              : feedback.type === 'warning'
+                ? 'border-amber-300 bg-amber-50 text-amber-900'
+                : 'border-rose-200 bg-rose-50 text-rose-800'
           }`}
         >
           {feedback.type === 'success' ? (
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
-          ) : null}
+          ) : (
+            <AlertTriangle
+              className={`mt-0.5 h-4 w-4 shrink-0 ${
+                feedback.type === 'warning' ? 'text-amber-600' : 'text-rose-600'
+              }`}
+            />
+          )}
           <span className="break-all leading-relaxed">{feedback.text}</span>
         </div>
       )}
+
+      {/* 歸還自動歸類異常摘要提示 */}
+      {lastOcrSummary && lastOcrSummary.autoAnomalyPhotos.length > 0 && (
+        <div
+          role="alert"
+          className="mt-3 rounded-xl border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900"
+        >
+          <div className="mb-1.5 flex items-center gap-1.5 font-bold text-rose-800">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            歸還架號自動比對不符（已移至「歸還異常照片區」並記錄 Excel）
+          </div>
+          <p className="mb-1.5 text-[11px] text-rose-700">
+            本單實際借出架號：
+            <span className="font-mono font-bold">
+              {normalizedExpectedRacks.length > 0 ? normalizedExpectedRacks.join(', ') : '無號碼'}
+            </span>
+          </p>
+          <ul className="space-y-1 text-[11px]">
+            {lastOcrSummary.autoAnomalyPhotos.map((ap) => (
+              <li key={ap.filename} className="rounded-lg bg-white/80 px-2.5 py-1.5 font-mono">
+                <span className="font-semibold text-slate-800">
+                  {ap.displayName || ap.filename}
+                </span>
+                {' · '}辨識架號：{ap.detectedRacks?.join(', ') || '—'}
+                {' · '}
+                <span className="font-bold text-rose-700">
+                  不符：{ap.mismatchedRacks?.join(', ') || '—'}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {lastOcrSummary.excelResult?.message && (
+            <p className="mt-1.5 text-[11px] font-medium text-amber-800">
+              {lastOcrSummary.excelResult.message}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* 未能辨識出明顯架號時之輕提醒（不移入異常） */}
+      {lastOcrSummary &&
+        lastOcrSummary.unreadableCount > 0 &&
+        lastOcrSummary.warningCount === 0 && (
+          <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-blue-600" />
+            <span>
+              有 {lastOcrSummary.unreadableCount}{' '}
+              張照片因拍攝距離、角度、反光或本單為「無號碼」，未能自動辨識出架號，已依所選分類存檔，請現場人員目視確認無誤即可。
+            </span>
+          </div>
+        )}
+
+      {/* 原生 dialog：「外借成品架照片」異常架號警示確認視窗 */}
+      <dialog
+        ref={warningDialogRef}
+        aria-labelledby={warningTitleId}
+        onCancel={(e) => {
+          e.preventDefault();
+          if (!resolvingFile) setWarningPhotos([]);
+        }}
+        className="m-auto max-h-[90dvh] w-[calc(100%-1.5rem)] max-w-lg overflow-hidden rounded-2xl bg-white p-0 text-slate-900 shadow-2xl"
+      >
+        {warningPhotos.length > 0 && (
+          <div className="flex max-h-[90dvh] flex-col">
+            <div className="flex items-start justify-between gap-2 border-b border-rose-200 bg-rose-50 px-4 py-3">
+              <div className="flex items-start gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-600 text-white">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div>
+                  <h1 id={warningTitleId} className="text-sm font-bold text-rose-900">
+                    外借成品架照片架號異常，請人員確認！
+                  </h1>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-rose-700">
+                    電腦比對照片中的成品架編號與外借單「{loanNo}」不符，請確認是否拿錯架子或選錯單號。
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={resolvingFile !== null}
+                onClick={() => setWarningPhotos([])}
+                aria-label="稍後於下方清單確認"
+                className="rounded-lg p-1 text-rose-700 hover:bg-rose-100 disabled:opacity-40"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-3 overflow-y-auto p-4">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+                <span className="font-semibold text-slate-600">本單實際借出架號：</span>
+                <span className="font-mono font-bold text-blue-800">
+                  {normalizedExpectedRacks.length > 0
+                    ? normalizedExpectedRacks.join(', ')
+                    : '無號碼'}
+                </span>
+              </div>
+
+              {warningPhotos.map((wp) => {
+                const thumbUrl = warningThumbs[wp.filename];
+                const busy = resolvingFile === wp.filename;
+                return (
+                  <div
+                    key={wp.filename}
+                    className="rounded-xl border border-amber-300 bg-amber-50/40 p-3"
+                  >
+                    <div className="flex gap-3">
+                      <div className="h-20 w-20 shrink-0 overflow-hidden rounded-lg border border-slate-200 bg-slate-200">
+                        {thumbUrl ? (
+                          <img
+                            src={thumbUrl}
+                            alt={wp.filename}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center">
+                            <Loader2 className="h-4 w-4 animate-spin text-slate-400" />
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1 text-xs">
+                        <p className="truncate font-mono text-[11px] font-semibold text-slate-700">
+                          {wp.displayName || wp.filename}
+                        </p>
+                        <p className="mt-1 text-slate-700">
+                          照片辨識架號：
+                          <span className="font-mono font-bold text-slate-900">
+                            {wp.detectedRacks?.join(', ') || '—'}
+                          </span>
+                        </p>
+                        <p className="mt-0.5 text-rose-700">
+                          不符架號：
+                          <span className="font-mono font-bold">
+                            {wp.mismatchedRacks?.join(', ') || '—'}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                      <button
+                        type="button"
+                        disabled={resolvingFile !== null}
+                        onClick={() => handleResolveWarning(wp.filename, 'delete')}
+                        className="inline-flex items-center justify-center gap-1 rounded-xl border border-rose-300 bg-white px-3 py-2 text-xs font-bold text-rose-700 active:bg-rose-50 disabled:opacity-50"
+                      >
+                        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                        刪除此照重拍
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={resolvingFile !== null}
+                        onClick={() => handleResolveWarning(wp.filename, 'move_to_anomaly')}
+                        className="inline-flex items-center justify-center gap-1 rounded-xl bg-amber-600 px-3 py-2 text-xs font-bold text-white shadow-sm active:bg-amber-700 disabled:opacity-50"
+                      >
+                        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <AlertTriangle className="h-3.5 w-3.5" />}
+                        移入異常＋記 Excel
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={resolvingFile !== null}
+                        onClick={() => handleResolveWarning(wp.filename, 'confirm_ok')}
+                        className="inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white shadow-sm active:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                        確認無誤保留
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="border-t border-slate-200 bg-slate-50 px-4 py-2.5 text-right">
+              <button
+                type="button"
+                disabled={resolvingFile !== null}
+                onClick={() => setWarningPhotos([])}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-600 active:bg-slate-100"
+              >
+                暫時關閉（待下方清單再確認）
+              </button>
+            </div>
+          </div>
+        )}
+      </dialog>
     </section>
   );
 }

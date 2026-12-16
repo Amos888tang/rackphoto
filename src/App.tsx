@@ -225,12 +225,14 @@ export default function App() {
               <>
                 <PhotoUploader
                   loanNo={loanDetail.fullDocNo}
+                  expectedRacks={loanDetail.rackCodes}
                   onUploaded={handlePhotoUploaded}
                   onAuthExpired={handleAuthExpired}
                 />
 
                 <UploadedGallery
                   loanNo={loanDetail.fullDocNo}
+                  expectedRacks={loanDetail.rackCodes}
                   photos={loanDetail.photos}
                   onPhotosDeleted={handlePhotoUploaded}
                   onAuthExpired={handleAuthExpired}
