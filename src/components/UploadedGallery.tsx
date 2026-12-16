@@ -27,6 +27,7 @@ interface UploadedGalleryProps {
   expectedRacks?: string[];
   photos: UploadedPhotoMeta[];
   refreshing?: boolean;
+  onRefresh?: () => Promise<void> | void;
   onPhotosDeleted: () => Promise<void> | void;
   onAuthExpired: () => void;
 }
@@ -96,6 +97,7 @@ export function UploadedGallery({
   expectedRacks = [],
   photos,
   refreshing = false,
+  onRefresh,
   onPhotosDeleted,
   onAuthExpired,
 }: UploadedGalleryProps) {
@@ -497,7 +499,10 @@ export function UploadedGallery({
   const handleManualRefresh = async () => {
     if (refreshing || deleting) return;
     setFeedback(null);
-    await Promise.all([refreshConnectionStatus(), Promise.resolve(onPhotosDeleted())]);
+    await Promise.all([
+      refreshConnectionStatus(),
+      Promise.resolve(onRefresh ? onRefresh() : onPhotosDeleted()),
+    ]);
   };
 
   const handleConfirmDelete = async () => {

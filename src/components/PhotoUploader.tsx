@@ -7,6 +7,7 @@ import {
   Images,
   Info,
   Loader2,
+  RefreshCw,
   Trash2,
   UploadCloud,
   X,
@@ -31,6 +32,9 @@ import { putCachedPhotoBlob } from '../utils/photoCache';
 interface PhotoUploaderProps {
   loanNo: string;
   expectedRacks?: string[];
+  clearAlertsSignal?: number;
+  refreshing?: boolean;
+  onRefresh?: () => Promise<void> | void;
   onUploaded: () => void;
   onAuthExpired: () => void;
 }
@@ -44,6 +48,9 @@ const CATEGORY_FOLDER_DESC: Record<PhotoCategory, string> = {
 export function PhotoUploader({
   loanNo,
   expectedRacks = [],
+  clearAlertsSignal = 0,
+  refreshing = false,
+  onRefresh,
   onUploaded,
   onAuthExpired,
 }: PhotoUploaderProps) {
@@ -89,7 +96,24 @@ export function PhotoUploader({
     setFeedback(null);
     setLastOcrSummary(null);
     setWarningPhotos([]);
-  }, [loanNo]);
+  }, [loanNo, clearAlertsSignal]);
+
+  const handleRefreshAndClearAlerts = async () => {
+    if (uploading || refreshing) return;
+    setFeedback(null);
+    setLastOcrSummary(null);
+    setWarningPhotos([]);
+    if (onRefresh) {
+      await Promise.resolve(onRefresh());
+    }
+  };
+
+  const hasAlertMessages = Boolean(
+    feedback ||
+      (lastOcrSummary &&
+        (lastOcrSummary.autoAnomalyPhotos.length > 0 ||
+          (lastOcrSummary.unreadableCount > 0 && lastOcrSummary.warningCount === 0)))
+  );
 
   // 控制異常確認原生 dialog 開關
   useEffect(() => {
@@ -442,17 +466,29 @@ export function PhotoUploader({
 
   return (
     <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-      <div className="mb-3 flex items-center justify-between gap-2">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-700 text-xs font-bold text-white">
             3
           </span>
           <h2 className="text-base font-bold text-slate-900">拍照 / 上傳照片</h2>
         </div>
-        <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3 py-1 font-mono text-base font-extrabold tracking-wide text-blue-900">
-          <FolderCheck className="h-4 w-4 shrink-0 text-emerald-600" />
-          {loanNo}
-        </span>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleRefreshAndClearAlerts()}
+            disabled={uploading || refreshing}
+            title="重新整理並清除上傳提示訊息"
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-semibold text-slate-700 transition active:bg-slate-100 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-blue-600' : ''}`} />
+            {refreshing ? '更新中' : '重新整理'}
+          </button>
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-blue-200 bg-blue-50 px-2.5 py-1 font-mono text-sm font-extrabold tracking-wide text-blue-900">
+            <FolderCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+            {loanNo}
+          </span>
+        </div>
       </div>
 
       {/* 三大照片分類選擇 */}
@@ -868,6 +904,21 @@ export function PhotoUploader({
             </span>
           </div>
         )}
+
+      {/* 黃框／紅框提示訊息快速清除按鈕 */}
+      {hasAlertMessages && (
+        <div className="mt-2.5 flex justify-end">
+          <button
+            type="button"
+            onClick={() => void handleRefreshAndClearAlerts()}
+            disabled={uploading || refreshing}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition active:bg-slate-100 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-blue-600' : ''}`} />
+            重新整理（清除上方訊息）
+          </button>
+        </div>
+      )}
 
       {/* 原生 dialog：「外借成品架照片」異常架號警示確認視窗 */}
       <dialog

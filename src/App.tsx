@@ -34,6 +34,7 @@ export default function App() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailRefreshing, setDetailRefreshing] = useState(false);
   const [bannerError, setBannerError] = useState('');
+  const [clearAlertsSignal, setClearAlertsSignal] = useState(0);
 
   const handleAuthExpired = useCallback(() => {
     setUser(null);
@@ -139,6 +140,16 @@ export default function App() {
     ]);
   }, [selectedDocNo, loadLoanDetail, loadLoans, searchQuery, statusFilter]);
 
+  // 手動按「重新整理」時，同步刷新資料並清除第 3 步上傳結果黃框 / 紅框等警示訊息
+  const handleManualRefreshAll = useCallback(async () => {
+    setClearAlertsSignal((n) => n + 1);
+    setBannerError('');
+    await Promise.all([
+      selectedDocNo ? loadLoanDetail(selectedDocNo, { silent: true }) : Promise.resolve(),
+      loadLoans(searchQuery, statusFilter),
+    ]);
+  }, [selectedDocNo, loadLoanDetail, loadLoans, searchQuery, statusFilter]);
+
   const handleLogout = async () => {
     await logoutApi();
     handleAuthExpired();
@@ -177,7 +188,7 @@ export default function App() {
                   <h1 className="text-sm font-bold leading-tight">
                     成品架外借照片上傳{' '}
                     <span className="font-mono text-[10px] font-normal text-sky-300/80">
-                      v1216.2
+                      v1216.3
                     </span>
                   </h1>
                   <p className="text-[11px] text-slate-300">
@@ -241,6 +252,9 @@ export default function App() {
                 <PhotoUploader
                   loanNo={loanDetail.fullDocNo}
                   expectedRacks={loanDetail.rackCodes}
+                  clearAlertsSignal={clearAlertsSignal}
+                  refreshing={detailRefreshing}
+                  onRefresh={handleManualRefreshAll}
                   onUploaded={handlePhotoUploaded}
                   onAuthExpired={handleAuthExpired}
                 />
@@ -250,6 +264,7 @@ export default function App() {
                   expectedRacks={loanDetail.rackCodes}
                   photos={loanDetail.photos}
                   refreshing={detailRefreshing}
+                  onRefresh={handleManualRefreshAll}
                   onPhotosDeleted={handlePhotoUploaded}
                   onAuthExpired={handleAuthExpired}
                 />
