@@ -80,6 +80,17 @@ export interface UploadResult {
   failed?: Array<{ originalName: string; reason: string }>;
 }
 
+export interface DeletePhotosResult {
+  status: 'success' | 'error';
+  message: string;
+  loanNo: string;
+  deletedCount: number;
+  failedCount: number;
+  deleted: string[];
+  failed: Array<{ filename: string; reason: string }>;
+  totalPhotos: number;
+}
+
 export const PHOTO_CATEGORIES = [
   '裝車照',
   '簽收單',

@@ -1,4 +1,4 @@
-import type { LoanDetail, LoanSummary, UploadResult, UserProfile } from '../types';
+import type { DeletePhotosResult, LoanDetail, LoanSummary, UploadResult, UserProfile } from '../types';
 
 const STORAGE_TOKEN_KEY = 'rackphoto_auth_token';
 const STORAGE_COMPANY_PIN_KEY = 'rackphoto_company_pin';
@@ -312,5 +312,18 @@ export function uploadPhotosApi(params: {
 
     xhr.timeout = 120000; // 2 分鐘逾時保護
     xhr.send(formData);
+  });
+}
+
+export async function deletePhotosApi(
+  loanNo: string,
+  filenames: string[]
+): Promise<DeletePhotosResult> {
+  return requestJson<DeletePhotosResult>('/api/delete-photos.php', {
+    method: 'POST',
+    body: {
+      loan_no: loanNo,
+      filenames,
+    },
   });
 }

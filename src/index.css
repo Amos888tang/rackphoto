@@ -11,8 +11,14 @@
   }
 }
 
-/* 原生 dialog 背景遮罩 */
+/* 原生 dialog 滾動鎖定與背景遮罩 */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
 dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
   background-color: rgba(15, 23, 42, 0.72);
   backdrop-filter: blur(4px);
 }
